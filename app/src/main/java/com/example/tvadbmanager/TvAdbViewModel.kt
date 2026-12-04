@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +13,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+/** Как вкладка «Мышь» превращает движение пальца в движение указателя. */
+enum class PointerMode(val title: String) {
+    /** Как на тачпаде ноутбука: курсор живёт отдельно, палец двигает его относительно. */
+    RELATIVE("Курсор"),
+
+    /** Как на тачскрине: палец попадает точно в точку экрана. */
+    ABSOLUTE("Тап")
+}
 
 /** Строка терминала: отправленная команда или её вывод. */
 data class LogLine(val text: String, val isCommand: Boolean)
@@ -134,6 +144,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                     remoteStatus = null
                     apkStatus = null
                     toolsStatus = null
+                    // Если вкладка «Мышь» уже открыта, поток экрана перезапускаем на новом соединении
+                    attachedSurface?.let { startVideo(it) }
                 },
                 onFailure = { error ->
                     connected = false
@@ -147,6 +159,9 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        stopScreen()
+        screenState = ScreenState.IDLE
+        screenMessage = null
         adb.disconnect()
         connected = false
         connecting = false
@@ -788,6 +803,194 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ------------------------------------------------------------ мышь и экран
+
+    var pointerMode by mutableStateOf(PointerMode.RELATIVE)
+        private set
+
+    /** Позиция курсора в долях экрана ТВ: 0..1 по каждой оси. */
+    var cursorX by mutableStateOf(0.5f)
+        private set
+
+    var cursorY by mutableStateOf(0.5f)
+        private set
+
+    var screenState by mutableStateOf(ScreenState.IDLE)
+        private set
+
+    var screenMessage by mutableStateOf<String?>(null)
+        private set
+
+    var videoWidth by mutableStateOf(0)
+        private set
+
+    var videoHeight by mutableStateOf(0)
+        private set
+
+    /** Кадр покадрового режима: нужен, когда screenrecord на прошивке недоступен. */
+    var fallbackFrame by mutableStateOf<Bitmap?>(null)
+        private set
+
+    /** Точка последнего клика — вспышка рисуется мгновенно, не дожидаясь ТВ. */
+    var clickX by mutableStateOf<Float?>(null)
+        private set
+
+    var clickY by mutableStateOf<Float?>(null)
+        private set
+
+    var clickTick by mutableStateOf(0)
+        private set
+
+    private var stream: ScreenStream? = null
+    private var poller: FramePoller? = null
+    private var attachedSurface: Surface? = null
+
+    /** Вызывается из слушателя TextureView, когда поверхность готова. */
+    fun attachScreen(surface: Surface) {
+        if (attachedSurface === surface) return
+        detachScreen()
+        attachedSurface = surface
+        if (!connected) {
+            screenState = ScreenState.IDLE
+            screenMessage = "Подключитесь к ТВ"
+            return
+        }
+        startVideo(surface)
+    }
+
+    /** Полное освобождение: вызывается, когда вкладка «Мышь» ушла с экрана. */
+    fun detachScreen() {
+        stopScreen()
+        attachedSurface?.release()
+        attachedSurface = null
+        fallbackFrame = null
+        screenState = ScreenState.IDLE
+        screenMessage = null
+    }
+
+    private fun stopScreen() {
+        stream?.stop()
+        stream = null
+        poller?.stop()
+        poller = null
+        fallbackFrame = null
+    }
+
+    fun restartScreen() {
+        val surface = attachedSurface
+        if (surface == null) {
+            screenState = ScreenState.ERROR
+            screenMessage = "Нет поверхности для вывода"
+            return
+        }
+        startVideo(surface)
+    }
+
+    private fun startVideo(surface: Surface) {
+        stopScreen()
+        screenState = ScreenState.STARTING
+        screenMessage = null
+
+        val created = ScreenStream(adb, viewModelScope)
+        created.onState = { state, message ->
+            if (state == ScreenState.ERROR) {
+                // Чёрный экран вместо картинки недопустим — уходим в покадровый режим.
+                viewModelScope.launch { startPolling(message) }
+            } else {
+                screenState = state
+                if (message != null) screenMessage = message
+            }
+        }
+        created.onVideoSize = { width, height ->
+            videoWidth = width
+            videoHeight = height
+        }
+        stream = created
+        created.start(surface)
+    }
+
+    private fun startPolling(reason: String?) {
+        if (poller != null) return
+        stream?.stop()
+        stream = null
+        screenState = ScreenState.FALLBACK
+        screenMessage = reason ?: "Покадровый режим"
+        val created = FramePoller(adb, viewModelScope)
+        poller = created
+        created.start(
+            intervalMs = 400L,
+            onFrame = { frame -> fallbackFrame = frame },
+            onError = { error -> screenMessage = error.message ?: "Кадр не получен" }
+        )
+    }
+
+    fun choosePointerMode(mode: PointerMode) {
+        pointerMode = mode
+    }
+
+    /** Сдвиг курсора в долях экрана: двигается указатель, а не содержимое ТВ. */
+    fun moveCursorBy(dx: Float, dy: Float) {
+        cursorX = (cursorX + dx).coerceIn(0f, 1f)
+        cursorY = (cursorY + dy).coerceIn(0f, 1f)
+    }
+
+    fun placeCursor(normalizedX: Float, normalizedY: Float) {
+        cursorX = normalizedX.coerceIn(0f, 1f)
+        cursorY = normalizedY.coerceIn(0f, 1f)
+    }
+
+    fun click() {
+        clickAt(cursorX, cursorY)
+    }
+
+    fun clickAt(normalizedX: Float, normalizedY: Float) {
+        val x = normalizedX.coerceIn(0f, 1f)
+        val y = normalizedY.coerceIn(0f, 1f)
+        cursorX = x
+        cursorY = y
+        clickX = x
+        clickY = y
+        clickTick += 1
+        if (!requireConnection()) return
+        viewModelScope.launch {
+            adb.sendTap(x, y).onFailure { reportError(it) }
+        }
+    }
+
+    fun longPress() {
+        val x = cursorX
+        val y = cursorY
+        clickX = x
+        clickY = y
+        clickTick += 1
+        if (!requireConnection()) return
+        viewModelScope.launch {
+            adb.sendLongPress(x, y).onFailure { reportError(it) }
+        }
+    }
+
+    /** Прокрутка списка: свайп по центру экрана. */
+    fun scroll(down: Boolean) {
+        if (!requireConnection()) return
+        viewModelScope.launch {
+            val result = if (down) {
+                adb.sendSwipe(0.5f, 0.28f, 0.5f, 0.72f, durationMs = 240)
+            } else {
+                adb.sendSwipe(0.5f, 0.72f, 0.5f, 0.28f, durationMs = 240)
+            }
+            result.onFailure { reportError(it) }
+        }
+    }
+
+    /** Свайп из точки A в точку B: перетаскивание, прокрутка слайдера и т.п. */
+    fun drag(fromX: Float, fromY: Float, toX: Float, toY: Float) {
+        if (!requireConnection()) return
+        viewModelScope.launch {
+            adb.sendSwipe(fromX, fromY, toX, toY, durationMs = 220)
+                .onFailure { reportError(it) }
+        }
+    }
+
     // ------------------------------------------------------------- диалоги
 
     var confirmRequest by mutableStateOf<ConfirmRequest?>(null)
@@ -806,6 +1009,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     // ------------------------------------------------------------- жизненный цикл
 
     override fun onCleared() {
+        detachScreen()
         adb.close()
         super.onCleared()
     }

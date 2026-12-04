@@ -117,6 +117,8 @@ TvAdbManager/
       ├─ res/drawable/ic_launcher_app.xml (infra)
       └─ java/com/example/tvadbmanager/
          ├─ AdbManager.kt          (core)
+         ├─ ScreenStream.kt        (core: живой экран H.264 + покадровый резерв)
+         ├─ UpdateManager.kt       (core: проверка обновлений)
          ├─ MainActivity.kt        (ui)
          └─ TvAdbViewModel.kt      (ui)
 ```
@@ -192,6 +194,13 @@ class AdbManager(private val context: Context) {
     suspend fun sendSwipe(
         fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Int = 120
     ): Result<Unit>
+    suspend fun sendLongPress(
+        normalizedX: Float, normalizedY: Float, durationMs: Int = 800
+    ): Result<Unit>
+
+    // Живой экран
+    suspend fun openScreenSession(service: String): Result<ScreenSession>
+    suspend fun grabFrame(): Result<Bitmap>
 
     // Приложения
     suspend fun listPackages(includeSystem: Boolean): Result<List<AppEntry>>
@@ -265,8 +274,10 @@ class AdbManager(private val context: Context) {
   3. кнопка «Отключиться» + авто-заполнение последнего IP;
   4. у пакета — кнопки: запустить, заморозить/разморозить (по флагу `disabled`), удалить;
   5. удаление и заморозка стокового лаунчера — только через `AlertDialog` с подтверждением;
-  6. тачпад — один `pointerInput` (`awaitEachGesture` + `awaitFirstDown`), тап vs свайп
-     различать по дистанции/времени, отправлять не чаще ~70 мс (троттлинг);
+  6. вкладка «Мышь» — живой экран ТВ (`screenrecord` → `MediaCodec` → `TextureView`) и видимый
+     курсор: палец двигает указатель локально, на ТВ уходит только клик; режимы «Курсор»
+     (относительный) и «Тап» (абсолютный); при недоступном `screenrecord` — покадровый резерв
+     `screencap -p`. Поток экрана идёт по отдельному ADB-соединению, чтобы не задерживать команды;
   7. терминал — история как `SnapshotStateList<LogLine>` + `LazyColumn` (не одна строка
      с конкатенацией), кнопка «Очистить», копирование вывода;
   8. интерактивный скриншот — обновлять по кнопке/после паузы, а не на каждый тап;

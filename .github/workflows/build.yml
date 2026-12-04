@@ -103,7 +103,7 @@ jobs:
           elif [ "$REF_TYPE" = "tag" ]; then
             VERSION="${REF_NAME}"
           else
-            VERSION="1.2.0"
+            VERSION="1.3.0"
           fi
           VERSION="${VERSION#v}"
           IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"

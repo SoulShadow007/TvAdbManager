@@ -14,8 +14,8 @@ android {
         targetSdk = 34
         // CI передаёт -PappVersionName/-PappVersionCode из тега vX.Y.Z,
         // поэтому номер версии живёт в теге, а не в этом файле.
-        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2
-        versionName = (findProperty("appVersionName") as String?) ?: "1.2.0"
+        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
+        versionName = (findProperty("appVersionName") as String?) ?: "1.3.0"
 
         vectorDrawables {
             useSupportLibrary = true

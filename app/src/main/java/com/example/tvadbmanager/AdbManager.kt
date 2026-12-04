@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import dadb.AdbKeyPair
+import dadb.AdbStream
 import dadb.Dadb
 import dadb.InstallResult
 import dadb.SyncResult
@@ -61,6 +62,20 @@ data class AppEntry(
     val disabled: Boolean
 )
 
+/**
+ * Одноразовое соединение под видеопоток.
+ * Закрываем и поток, и клиент: иначе на ТВ копятся висящие ADB-сессии.
+ */
+class ScreenSession(
+    private val client: Dadb,
+    val stream: AdbStream
+) : AutoCloseable {
+    override fun close() {
+        runCatching { stream.close() }
+        runCatching { client.close() }
+    }
+}
+
 private const val NO_CONNECTION = "Нет подключения к ТВ"
 private const val ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
 private const val ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
@@ -83,6 +98,13 @@ class AdbManager(private val context: Context) {
 
     @Volatile
     private var dadb: Dadb? = null
+
+    // Нужны, чтобы открыть отдельное соединение под видеопоток.
+    @Volatile
+    private var lastHost: String? = null
+
+    @Volatile
+    private var lastPort: Int = 5555
 
     // Ключ генерируется один раз и дальше переиспользуется (никакого readDefault()).
     private var keyPair: AdbKeyPair? = null
@@ -136,6 +158,8 @@ class AdbManager(private val context: Context) {
                 }
 
                 dadb = client
+                lastHost = address
+                lastPort = port
                 fetchScreenResolution()
                 refreshAdbKeyboardState()
 
@@ -246,6 +270,20 @@ class AdbManager(private val context: Context) {
         return runShellCommand("input tap $x $y")
     }
 
+    /**
+     * Долгое нажатие = свайп нулевой длины.
+     * `input` не умеет long press, но DOWN + выдержка + UP — это ровно то, что нужно системе.
+     */
+    suspend fun sendLongPress(
+        normalizedX: Float,
+        normalizedY: Float,
+        durationMs: Int = 800
+    ): Result<Unit> {
+        val x = (normalizedX.coerceIn(0f, 1f) * screenWidth).toInt()
+        val y = (normalizedY.coerceIn(0f, 1f) * screenHeight).toInt()
+        return runShellCommand("input swipe $x $y $x $y $durationMs")
+    }
+
     suspend fun sendSwipe(
         fromX: Float,
         fromY: Float,
@@ -259,6 +297,47 @@ class AdbManager(private val context: Context) {
         val endY = (toY.coerceIn(0f, 1f) * screenHeight).toInt()
         val duration = if (durationMs > 0) durationMs else 120
         return runShellCommand("input swipe $startX $startY $endX $endY $duration")
+    }
+
+    // ---------- Живой экран ----------
+
+    /**
+     * Отдельное соединение под видеопоток.
+     *
+     * Почему не общее: поток H.264 идёт непрерывно и занимает очередь пакетов ADB.
+     * Пока видео течёт по тому же сокету, что и команды, нажатия встают в очередь за кадрами.
+     * Разные соединения развязывают их — команды пульта проходят независимо от картины.
+     */
+    suspend fun openScreenSession(service: String): Result<ScreenSession> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val host = lastHost ?: throw IllegalStateException(NO_CONNECTION)
+                val client = Dadb.create(
+                    host = host,
+                    port = lastPort,
+                    keyPair = getOrCreateKeyPair(),
+                    connectTimeout = 5000
+                )
+                try {
+                    ScreenSession(client, client.open(service))
+                } catch (t: Throwable) {
+                    runCatching { client.close() }
+                    throw t
+                }
+            }
+        }
+
+    /** Один PNG-кадр экрана целиком в память, без временных файлов на устройстве. */
+    suspend fun grabFrame(): Result<Bitmap> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = dadb ?: throw IllegalStateException(NO_CONNECTION)
+            val bytes = client.open("exec:screencap -p").use { stream ->
+                stream.source.readByteArray()
+            }
+            if (bytes.size < 8) throw IllegalStateException("Пустой кадр экрана")
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw IllegalStateException("Кадр экрана не декодируется (${bytes.size} байт)")
+        }
     }
 
     private fun escapeInputText(text: String): String {
