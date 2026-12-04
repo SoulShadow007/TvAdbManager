@@ -12,11 +12,27 @@ android {
         applicationId = "com.example.tvadbmanager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.1.0"
+        // CI передаёт -PappVersionName/-PappVersionCode из тега vX.Y.Z,
+        // поэтому номер версии живёт в теге, а не в этом файле.
+        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2
+        versionName = (findProperty("appVersionName") as String?) ?: "1.2.0"
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    signingConfigs {
+        // Keystore подкладывает CI и передаёт пути/пароли через переменные окружения.
+        // Локально переменных нет — release собирается без подписи, debug не затрагивается.
+        create("release") {
+            val storePath = System.getenv("TVADB_KEYSTORE_FILE")
+            if (storePath != null && File(storePath).isFile) {
+                storeFile = File(storePath)
+                storePassword = System.getenv("TVADB_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("TVADB_KEY_ALIAS")
+                keyPassword = System.getenv("TVADB_KEY_PASSWORD")
+            }
         }
     }
 
@@ -27,6 +43,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val releaseSigning = signingConfigs.getByName("release")
+            if (releaseSigning.storeFile != null) {
+                signingConfig = releaseSigning
+            }
         }
     }
 
@@ -41,6 +61,8 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig.VERSION_NAME нужен кнопке «Проверить обновления».
+        buildConfig = true
     }
 
     packaging {

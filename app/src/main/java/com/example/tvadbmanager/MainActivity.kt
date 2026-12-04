@@ -185,6 +185,11 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
                 TopAppBar(
                     title = { Text("TV ADB Manager", fontWeight = FontWeight.SemiBold) },
                     actions = {
+                        if (vm.updateInfo != null) {
+                            TextButton(onClick = { vm.selectTab(3) }) {
+                                Text("Обновление", color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
                         Text(
                             text = if (vm.connected) "Подключено" else "Нет связи",
                             style = MaterialTheme.typography.labelMedium,
@@ -940,7 +945,96 @@ private fun ToolsTab(vm: TvAdbViewModel) {
                 )
             }
         }
+        item { UpdateCard(vm) }
     }
+}
+
+/**
+ * Обновление приложения: проверка GitHub Releases, загрузка APK
+ * и передача его системному установщику.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UpdateCard(vm: TvAdbViewModel) {
+    val info = vm.updateInfo
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Обновление приложения", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Установлена версия ${vm.currentVersion}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (info != null) {
+                Text(
+                    text = buildString {
+                        append("Доступна версия ").append(info.versionName)
+                        if (info.apkSizeBytes > 0) {
+                            append(" · ").append(formatSize(info.apkSizeBytes))
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (info.notes.isNotBlank()) {
+                    Text(
+                        text = info.notes.lineSequence()
+                            .filter { it.isNotBlank() }
+                            .take(6)
+                            .joinToString("\n"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (vm.updateDownloading) {
+                LinearProgressIndicator(
+                    progress = { vm.updateProgress / 100f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Скачано ${vm.updateProgress}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { vm.checkForUpdates() },
+                    enabled = !vm.updateChecking && !vm.updateDownloading
+                ) {
+                    if (vm.updateChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (vm.updateChecking) "Проверка…" else "Проверить обновления")
+                }
+                if (info != null) {
+                    Button(
+                        onClick = vm::downloadAndInstallUpdate,
+                        enabled = !vm.updateDownloading
+                    ) {
+                        Text("Скачать и установить")
+                    }
+                }
+            }
+            vm.updateMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+        }
+    }
+}
+
+private fun formatSize(bytes: Long): String {
+    val megabytes = bytes / (1024.0 * 1024.0)
+    return if (megabytes >= 1.0) "%.1f МБ".format(megabytes) else "${bytes / 1024} КБ"
 }
 
 @OptIn(ExperimentalLayoutApi::class)

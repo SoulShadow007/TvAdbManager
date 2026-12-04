@@ -488,6 +488,79 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ----------------------------------------------------------- обновления
+
+    private val updates = UpdateManager(application.applicationContext)
+
+    /** Версия, зашитая в APK при сборке: CI берёт её из тега vX.Y.Z. */
+    val currentVersion: String = BuildConfig.VERSION_NAME
+
+    var updateInfo by mutableStateOf<UpdateInfo?>(null)
+        private set
+
+    var updateChecking by mutableStateOf(false)
+        private set
+
+    var updateDownloading by mutableStateOf(false)
+        private set
+
+    var updateProgress by mutableStateOf(0)
+        private set
+
+    var updateMessage by mutableStateOf<String?>(null)
+        private set
+
+    init {
+        // Тихая проверка на старте: если сети нет — просто ничего не показываем.
+        checkForUpdates(manual = false)
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (updateChecking || updateDownloading) return
+        viewModelScope.launch {
+            updateChecking = true
+            if (manual) updateMessage = "Проверяем обновления…"
+            try {
+                val info = updates.checkForUpdate(currentVersion)
+                updateInfo = info
+                updateMessage = when {
+                    info != null -> "Доступна версия ${info.versionName}"
+                    manual -> "Установлена последняя версия"
+                    else -> null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (manual) {
+                    updateMessage = "Не удалось проверить: ${error.message ?: "нет сети"}"
+                }
+            } finally {
+                updateChecking = false
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = updateInfo ?: return
+        if (updateDownloading) return
+        viewModelScope.launch {
+            updateDownloading = true
+            updateProgress = 0
+            updateMessage = "Скачиваем ${info.versionName}…"
+            try {
+                val file = updates.download(info) { percent -> updateProgress = percent }
+                updateMessage = "Открываем установщик…"
+                updates.install(file)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateMessage = "Не удалось скачать: ${error.message ?: "неизвестная ошибка"}"
+            } finally {
+                updateDownloading = false
+            }
+        }
+    }
+
     // -------------------------------------------------------------- терминал
 
     val terminalLines = mutableStateListOf<LogLine>(

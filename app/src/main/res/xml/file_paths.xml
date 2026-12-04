@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Пути, которые FileProvider отдаёт наружу для установки обновления.
+  Только подпапка update/ в кэше: остальные файлы приложения недоступны.
+-->
+<paths>
+    <cache-path name="updates" path="update/" />
+</paths>
