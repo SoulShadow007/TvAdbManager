@@ -656,7 +656,7 @@ private fun ApkTab(vm: TvAdbViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
                             checked = vm.freezeStockLauncher,
-                            onCheckedChange = vm::setFreezeStockLauncher,
+                            onCheckedChange = vm::onFreezeStockLauncherChange,
                             enabled = !vm.launcherBusy
                         )
                         Text("Заморозить стоковый лаунчер", style = MaterialTheme.typography.bodySmall)

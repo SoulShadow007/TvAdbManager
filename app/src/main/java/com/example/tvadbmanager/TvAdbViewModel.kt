@@ -428,7 +428,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         launcherPackage = value
     }
 
-    fun setFreezeStockLauncher(value: Boolean) {
+    fun onFreezeStockLauncherChange(value: Boolean) {
         freezeStockLauncher = value
     }
 
