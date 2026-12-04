@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.TvAdbManager" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF101318</item>
+        <item name="android:navigationBarColor">#FF101318</item>
+    </style>
+</resources>
