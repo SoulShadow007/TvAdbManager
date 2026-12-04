@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+app/build/
+
+# Локальная конфигурация
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# macOS
+.DS_Store
+
+# Android
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.keystore
+
+# Wrapper-скрипты нужны в репозитории (сам jar в CI не требуется,
+# скрипты умеют скачивать дистрибутив Gradle)
+!gradle-wrapper.jar

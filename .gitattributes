@@ -1,0 +1,7 @@
+# Нормализация переводов строк: исходники всегда LF,
+# чтобы Windows-разработчик не коммитил CRLF в Kotlin/XML.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.apk binary
