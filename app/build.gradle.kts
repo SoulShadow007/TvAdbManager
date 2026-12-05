@@ -24,8 +24,11 @@ android {
         targetSdk = 34
         // CI передаёт -PappVersionName/-PappVersionCode из тега vX.Y.Z,
         // поэтому номер версии живёт в теге, а не в этом файле.
-        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
-        versionName = (findProperty("appVersionName") as String?) ?: "1.3.0"
+        // Дефолт ниже нужен только локальной сборке, но и он должен быть не
+        // меньше последнего релиза: versionCode ниже установленного Android
+        // не даст поставить сборку поверх выпущенной.
+        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10400
+        versionName = (findProperty("appVersionName") as String?) ?: "1.4.0"
 
         vectorDrawables {
             useSupportLibrary = true
