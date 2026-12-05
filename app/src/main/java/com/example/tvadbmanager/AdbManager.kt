@@ -2,6 +2,7 @@ package com.example.tvadbmanager
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
 import dadb.AdbConnectException
@@ -69,6 +70,24 @@ data class AppEntry(
 )
 
 /**
+ * Версия APK: одна и та же структура и для вшитого в сборку ShadowDeck,
+ * и для того, что реально стоит на ТВ. Так их можно честно сравнивать.
+ */
+data class LauncherApkInfo(
+    val packageName: String,
+    val versionCode: Long,
+    val versionName: String
+) {
+    /** Строка для UI: «3.0.0 (сборка 1569)». */
+    val title: String
+        get() = if (versionName.isBlank()) {
+            "сборка $versionCode"
+        } else {
+            "$versionName (сборка $versionCode)"
+        }
+}
+
+/**
  * Чем поднялся указатель на ТВ и что об этом сообщил сам инжектор.
  *
  * Нужно для карточки «Диагностика»: режим (`uhid`/`uinput`/`hover`/`touch`), факты
@@ -124,6 +143,24 @@ private val CURSORLESS_MODES = setOf(MouseInjector.MODE_HOVER, MouseInjector.MOD
 // который читает "unix:mode" через java.nio.file и на Android вообще может бросить.
 private const val PUSH_MODE = 420
 
+// ShadowDeck: вшитый лаунчер. APK кладёт в assets CI (и вручную — локальная
+// сборка), а на ТВ он ставится через pm install. Пакет — com.slimbox.pulselauncher.
+private const val SHADOWDECK_ASSET = "shadowdeck.apk"
+private const val SHADOWDECK_PACKAGE = "com.slimbox.pulselauncher"
+private const val REMOTE_SHADOWDECK_APK = "/data/local/tmp/shadowdeck.apk"
+private const val NO_BUNDLED_LAUNCHER = "В этой сборке нет вшитого лаунчера"
+
+// Стоковые лаунчеры ТВ, которые умеет будить «Откат на стоковый».
+private val STOCK_LAUNCHERS = listOf(
+    "com.google.android.tvlauncher",
+    "com.google.android.apps.tv.launcherx",
+    "com.android.tv.launcher"
+)
+
+// dumpsys package печатает версию в одной строке: "versionCode=1569 ... versionName=3.0.0".
+private val PACKAGE_VERSION_CODE = Regex("versionCode=(\\d+)")
+private val PACKAGE_VERSION_NAME = Regex("versionName=(\\S+)")
+
 private const val DEFAULT_SCAN_PORT = 5555
 private const val SCAN_TIMEOUT_MS = 250
 private const val SCAN_PARALLELISM = 48
@@ -168,6 +205,10 @@ class AdbManager(private val context: Context) {
     // обновляется в connect() и listPackages().
     @Volatile
     private var adbKeyboardPresent: Boolean = false
+
+    // Вшитый лаунчер копируется из assets в cache один раз; лок не даёт двум
+    // корутинам писать один и тот же файл.
+    private val launcherCopyLock = Any()
 
     /**
      * Связь с ТВ умерла на уровне сокета.
@@ -1036,49 +1077,311 @@ class AdbManager(private val context: Context) {
                     )
                 }
 
-                val homeActivity = resolveActivity(packageName, "android.intent.category.HOME")
-                    ?: throw IllegalStateException("В пакете $packageName не найдена HOME-активность")
-
-                val setHome = shell("cmd package set-home-activity $homeActivity")
-                // На части прошивок команды нет или она отклоняется. Проверяем ДО заморозки:
-                // иначе стоковый лаунчер уже отключён, а ТВ остаётся без HOME-экрана.
-                if (!setHome.ok) {
-                    throw IllegalStateException(
-                        "Не удалось назначить лаунчер главным: " +
-                            setHome.output.ifBlank { "команда set-home-activity отклонена" }
-                    )
-                }
-
-                var stockInfo = ""
-                if (freezeStockLauncher) {
-                    val stockLaunchers = listOf(
-                        "com.google.android.tvlauncher",
-                        "com.google.android.apps.tv.launcherx",
-                        "com.android.tv.launcher"
-                    )
-                    for (stock in stockLaunchers) {
-                        if (stock == packageName) continue
-                        val frozen = shell("pm disable-user --user 0 $stock")
-                        val frozenText = frozen.output.lowercase(Locale.US)
-                        // «Exception occurred…» тоже содержит слово disabled-контекста,
-                        // поэтому исключение проверяем отдельно.
-                        if (frozenText.contains("disabled") && !frozenText.contains("exception")) {
-                            stockInfo += "\nОтключён стоковый: $stock"
-                        }
-                    }
-                }
+                val homeActivity = setHomeActivity(packageName)
+                val stockInfo = if (freezeStockLauncher) freezeStockLaunchers(packageName) else ""
 
                 shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME")
 
                 buildString {
                     append("Лаунчер активирован: $homeActivity")
-                    if (setHome.output.isNotBlank()) append('\n').append(setHome.output.trim())
                     append(stockInfo)
                 }
             } finally {
                 tempFile.delete()
             }
         }
+    }
+
+    // ---------- Вшитый лаунчер ShadowDeck ----------
+    //
+    // Сценарий: APK ShadowDeck лежит в assets (его скачивает CI из релиза
+    // ShadowLauncher), по кнопке уезжает на ТВ во временный путь, ставится
+    // через `pm install -r`, при желании становится главным экраном, а стоковый
+    // лаунчер замораживается. Откат — `pm enable` + снова set-home-activity.
+
+    /** Версия вшитого APK. null — сборка без лаунчера (локальная сборка без assets). */
+    suspend fun bundledLauncherInfo(): LauncherApkInfo? = withContext(Dispatchers.IO) {
+        val file = bundledLauncherFile() ?: return@withContext null
+        launcherApkInfo(file)
+    }
+
+    /**
+     * Что стоит на ТВ. null — пакета нет.
+     *
+     * Это индикатор, а не действие: любые сбои чтения гасим в null, чтобы
+     * вкладка не падала из-за незнакомого формата `dumpsys`.
+     */
+    suspend fun installedLauncherInfo(
+        packageName: String = SHADOWDECK_PACKAGE
+    ): LauncherApkInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val dump = shell("dumpsys package $packageName").output
+            // На отсутствующем пакете dumpsys честно печатает "Unable to find package".
+            if (dump.contains("Unable to find package", ignoreCase = true)) return@runCatching null
+            val code = PACKAGE_VERSION_CODE.find(dump)?.groupValues?.get(1)?.toLongOrNull()
+                ?: return@runCatching null
+            val name = PACKAGE_VERSION_NAME.find(dump)?.groupValues?.get(1)
+                ?.takeIf { it.isNotBlank() && it != "null" }
+                .orEmpty()
+            LauncherApkInfo(packageName, code, name)
+        }.getOrNull()
+    }
+
+    /**
+     * Ставит вшитый ShadowDeck на ТВ.
+     *
+     * Подпись на телефоне отдельно не сверяем: APK ставится на ТВ, и вердикт по
+     * подписи выдаёт сам Android — `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+     *
+     * @param makeHome назначить ShadowDeck главным экраном сразу после установки
+     * @param freezeStock заморозить стоковые лаунчеры ТВ (только после удачного set-home)
+     */
+    suspend fun installBundledLauncher(
+        makeHome: Boolean,
+        freezeStock: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val apkFile = bundledLauncherFile()
+                ?: throw IllegalStateException(NO_BUNDLED_LAUNCHER)
+            val info = launcherApkInfo(apkFile)
+                ?: throw IllegalStateException("Вшитый лаунчер повреждён: не читается package info")
+            val client = requireClient()
+
+            try {
+                when (val pushed = client.push(apkFile, REMOTE_SHADOWDECK_APK, PUSH_MODE, System.currentTimeMillis())) {
+                    is SyncResult.Success -> Unit
+                    is SyncResult.Failure -> throw IllegalStateException(
+                        "Не удалось отправить лаунчер на ТВ: " +
+                            pushed.reason.ifBlank { "причина неизвестна" }
+                    )
+                }
+                val install = shell("pm install -r $REMOTE_SHADOWDECK_APK")
+                // exitCode у pm install не показатель: отказ тоже приходит с нулём.
+                // «Failure» проверяем отдельно — слово Success в выводе бывает и рядом с ним.
+                val installed = install.output.contains("Success") &&
+                    !install.output.contains("Failure")
+                if (!installed) {
+                    throw IllegalStateException(installFailureText(install.output))
+                }
+            } finally {
+                // Временный файл на ТВ не нужен ни при успехе, ни при ошибке.
+                runCatching { shell("rm -f $REMOTE_SHADOWDECK_APK") }
+            }
+
+            // pm install мог ответить Success для split/чужого пакета — проверяем факт.
+            if (!shell("pm path ${info.packageName}").output.contains("package:")) {
+                throw IllegalStateException(
+                    "pm install сообщил об успехе, но ${info.packageName} на ТВ не найден"
+                )
+            }
+
+            val homeActivity = if (makeHome) setHomeActivity(info.packageName) else null
+            val stockInfo = if (freezeStock) freezeStockLaunchers(info.packageName) else ""
+            if (homeActivity != null) {
+                shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME")
+            }
+
+            buildString {
+                append("ShadowDeck ${info.title} установлен")
+                if (homeActivity != null) append(", главный экран: $homeActivity")
+                append(stockInfo)
+            }
+        }
+    }
+
+    /** Назначить главным экраном уже установленный ShadowDeck — без переустановки. */
+    suspend fun makeShadowDeckHome(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireClient()
+            val installed = installedLauncherInfo()
+                ?: throw IllegalStateException(
+                    "ShadowDeck на ТВ не установлен — сначала установите вшитый лаунчер"
+                )
+            val homeActivity = setHomeActivity(installed.packageName)
+            shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME")
+            "Главный экран: $homeActivity (ShadowDeck ${installed.title})"
+        }
+    }
+
+    /**
+     * Откат на стоковый лаунчер: разморозить, назначить главным, запустить HOME.
+     *
+     * Ничего не удаляем: если стокового лаунчера на ТВ нет, честно говорим об этом,
+     * а не оставляем пользователя без домашнего экрана.
+     */
+    suspend fun restoreStockLauncher(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireClient()
+
+            val present = STOCK_LAUNCHERS.filter { stock ->
+                shell("pm path $stock").output.contains("package:")
+            }
+            if (present.isEmpty()) {
+                throw IllegalStateException(
+                    "На ТВ не найден стоковый лаунчер (${STOCK_LAUNCHERS.joinToString()}). " +
+                        "Возможно, он удалён прошивкой — вернуть домашний экран можно только восстановлением системы."
+                )
+            }
+
+            val enabled = mutableListOf<String>()
+            for (stock in present) {
+                // pm enable на уже включённом пакете безвреден и возвращает его в строй
+                // после нашей же заморозки.
+                shell("pm enable $stock")
+                enabled += stock
+            }
+
+            var chosen: String? = null
+            val failures = StringBuilder()
+            for (stock in enabled) {
+                val home = resolveActivity(stock, "android.intent.category.HOME") ?: continue
+                val setHome = shell("cmd package set-home-activity $home")
+                if (setHome.ok) {
+                    chosen = home
+                    break
+                }
+                failures.append("\n$stock: ").append(
+                    setHome.output.ifBlank { "команда set-home-activity отклонена" }
+                )
+            }
+            val homeActivity = chosen ?: throw IllegalStateException(
+                "Не удалось назначить стоковый лаунчер главным:$failures"
+            )
+
+            shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME")
+
+            buildString {
+                append("Домашний экран вернулся системе: $homeActivity")
+                append("\nРазморожено: ${enabled.joinToString()}")
+            }
+        }
+    }
+
+    /**
+     * Сравнить установленный ShadowDeck с вшитым.
+     *
+     * Понижать версию Android не даст (`INSTALL_FAILED_VERSION_DOWNGRADE`),
+     * поэтому такой случай описываем словами и предлагаем «Сделать главным».
+     */
+    suspend fun checkShadowDeckUpdate(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireClient()
+            val bundled = bundledLauncherInfo()
+                ?: throw IllegalStateException(NO_BUNDLED_LAUNCHER)
+            val installed = installedLauncherInfo()
+            when {
+                installed == null ->
+                    "ShadowDeck на ТВ не установлен. В этой сборке — ${bundled.title}."
+                installed.versionCode == bundled.versionCode ->
+                    "Обновление не нужно: на ТВ и в сборке одна версия — ${installed.title}."
+                installed.versionCode > bundled.versionCode ->
+                    "На ТВ новее, чем в сборке: ${installed.title} против ${bundled.title}. " +
+                        "Понижать версию нельзя — можно назначить установленную главным экраном."
+                else ->
+                    "Доступно обновление: на ТВ ${installed.title}, в сборке ${bundled.title}. " +
+                        "Нажмите «Установить ShadowDeck»."
+            }
+        }
+    }
+
+    /** assets/shadowdeck.apk → файл в cache: PackageManager и push умеют только с файлом. */
+    private fun bundledLauncherFile(): File? {
+        val assetNames = runCatching { context.assets.list("")?.toList() }.getOrNull()
+        if (assetNames?.contains(SHADOWDECK_ASSET) != true) return null
+        // Имя с versionCode: после обновления приложения старый cache-файл не должен
+        // выдавать себя за новый вшитый APK.
+        val target = File(context.cacheDir, "shadowdeck-${BuildConfig.VERSION_CODE}.apk")
+        synchronized(launcherCopyLock) {
+            if (target.isFile && target.length() > 0) return target
+            return runCatching {
+                // Копируем во временный файл и переименовываем: параллельный вызов
+                // не должен увидеть недописанный APK.
+                val tmp = File(context.cacheDir, "shadowdeck-bundled.tmp")
+                context.assets.open(SHADOWDECK_ASSET).use { source ->
+                    tmp.outputStream().use { destination -> source.copyTo(destination) }
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                target.takeIf { it.isFile && it.length() > 0 }
+            }.getOrNull()
+        }
+    }
+
+    private fun launcherApkInfo(file: File): LauncherApkInfo? = runCatching {
+        val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            ?: return@runCatching null
+        @Suppress("DEPRECATION")
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+        LauncherApkInfo(
+            packageName = info.packageName ?: return@runCatching null,
+            versionCode = code,
+            versionName = info.versionName?.trim().orEmpty()
+        )
+    }.getOrNull()
+
+    /** Текст отказа `pm install` — по коду ошибки, а не по простыне вывода. */
+    private fun installFailureText(rawOutput: String): String {
+        val text = rawOutput.trim()
+        val code = Regex("INSTALL_FAILED_[A-Z_]+").find(text)?.value
+        return when {
+            text.contains("INSTALL_FAILED_VERSION_DOWNGRADE") ->
+                "На ТВ уже стоит более новая версия ShadowDeck — понижать её нельзя. " +
+                    "Оставьте установленную: кнопка «Сделать главным» назначит её домашним экраном."
+
+            text.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") ->
+                "На ТВ стоит ShadowDeck с другой подписью (сборка из другого источника), " +
+                    "Android не даёт обновить её поверх. Удалите пакет на ТВ и установите вшитый заново."
+
+            text.contains("INSTALL_FAILED_ALREADY_EXISTS") ->
+                "ShadowDeck уже установлен на ТВ. Обновление поверх не удалось — " +
+                    "удалите пакет на ТВ и установите вшитый заново."
+
+            text.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") ->
+                "На ТВ не хватает места для установки ShadowDeck — освободите память и повторите."
+
+            !code.isNullOrBlank() -> "pm install отказал: $code\n$text"
+
+            else -> "pm install отказал: ${text.ifBlank { "пустой ответ" }}"
+        }
+    }
+
+    /** Назначить HOME-компонент пакета главным. Возвращает выбранный компонент. */
+    private suspend fun setHomeActivity(packageName: String): String {
+        val homeActivity = resolveActivity(packageName, "android.intent.category.HOME")
+            ?: throw IllegalStateException("В пакете $packageName не найдена HOME-активность")
+
+        val setHome = shell("cmd package set-home-activity $homeActivity")
+        // На части прошивок команды нет или она отклоняется. Проверяем ДО заморозки:
+        // иначе стоковый лаунчер уже отключён, а ТВ остаётся без HOME-экрана.
+        if (!setHome.ok) {
+            throw IllegalStateException(
+                "Не удалось назначить лаунчер главным: " +
+                    setHome.output.ifBlank { "команда set-home-activity отклонена" }
+            )
+        }
+        return homeActivity
+    }
+
+    /** Заморозить стоковые лаунчеры. Возвращает строки-отчёт для статуса. */
+    private suspend fun freezeStockLaunchers(keepPackage: String): String {
+        val report = StringBuilder()
+        for (stock in STOCK_LAUNCHERS) {
+            if (stock == keepPackage) continue
+            val frozen = shell("pm disable-user --user 0 $stock")
+            val frozenText = frozen.output.lowercase(Locale.US)
+            // «Exception occurred…» тоже содержит слово disabled-контекста,
+            // поэтому исключение проверяем отдельно.
+            if (frozenText.contains("disabled") && !frozenText.contains("exception")) {
+                report.append("\nОтключён стоковый: $stock")
+            }
+        }
+        return report.toString()
     }
 
     suspend fun pushFile(uri: Uri, remoteDir: String = "/sdcard/Download"): Result<String> =

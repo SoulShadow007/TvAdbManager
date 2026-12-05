@@ -56,6 +56,12 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         const val PREFS = "tv_adb_prefs"
         const val KEY_LAST_IP = "last_ip"
         const val KEY_SENSITIVITY = "sensitivity"
+
+        /** Делать ли ShadowDeck главным экраном сразу после установки (по умолчанию — да). */
+        const val KEY_MAKE_HOME = "make_home_after_install"
+
+        const val NO_BUNDLED_LAUNCHER = "В этой сборке нет вшитого лаунчера"
+        const val NEED_CONNECTION_SHADOWDECK = "Подключитесь к ТВ"
         const val DEFAULT_PORT = 5555
         const val MAX_TERMINAL_LINES = 400
 
@@ -219,6 +225,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                     restartMouse()
                     // Сторож проверяет сокет, пока приложение открыто
                     startWatchdog()
+                    // Версию ShadowDeck на ТВ видно только после подключения
+                    refreshShadowDeck()
                 },
                 onFailure = { error ->
                     connected = false
@@ -247,6 +255,12 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         adbKeyboardAvailable = false
         imeChecked = false
         stats = null
+        shadowDeckInstalled = null
+        shadowDeckStatus = if (shadowDeckBundled == null) {
+            NO_BUNDLED_LAUNCHER
+        } else {
+            "Подключитесь к ТВ, чтобы увидеть установленную версию ShadowDeck"
+        }
     }
 
     // ---------------------------------------------------------------- пульт
@@ -573,6 +587,194 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
             launcherBusy = false
+        }
+    }
+
+    // ------------------------------------------------------------- ShadowDeck
+    //
+    // Лаунчер вшит в сборку: assets/shadowdeck.apk. Его версию знает телефон,
+    // установленную — ТВ (dumpsys package). Сравнение версий делаем здесь, чтобы
+    // UI не пришлось самому разбираться, почему установка не понижает версию.
+
+    init {
+        // Состояние нужно ещё до подключения: по вшитой версии UI решает,
+        // показывать ли кнопку установки вообще.
+        viewModelScope.launch { readShadowDeckState() }
+    }
+
+    /** Версия вшитого в сборку ShadowDeck; null — сборка без APK. */
+    var shadowDeckBundled by mutableStateOf<String?>(null)
+        private set
+
+    /** Версия ShadowDeck на ТВ; null — не установлен либо ещё не прочитан. */
+    var shadowDeckInstalled by mutableStateOf<String?>(null)
+        private set
+
+    /** Человеческий статус: что на ТВ, что в сборке, чем это грозит. */
+    var shadowDeckStatus by mutableStateOf("")
+        private set
+
+    /**
+     * Делать ShadowDeck главным экраном сразу после установки.
+     *
+     * `val` + явный сеттер: имя `setMakeHomeAfterInstall` закреплено контрактом,
+     * а неявный сеттер `var` дал бы тот же JVM-слот и конфликт объявлений.
+     */
+    val makeHomeAfterInstall: Boolean
+        get() = makeHomeState
+
+    private var makeHomeState by mutableStateOf(prefs.getBoolean(KEY_MAKE_HOME, true))
+
+    fun setMakeHomeAfterInstall(value: Boolean) {
+        makeHomeState = value
+        prefs.edit().putBoolean(KEY_MAKE_HOME, value).apply()
+    }
+
+    fun installShadowDeck() {
+        if (launcherBusy) return
+        viewModelScope.launch {
+            val bundled = adb.bundledLauncherInfo()
+            shadowDeckBundled = bundled?.title
+            if (bundled == null) {
+                shadowDeckStatus = NO_BUNDLED_LAUNCHER
+                reportMessage(shadowDeckStatus)
+                return@launch
+            }
+            if (!connected) {
+                shadowDeckStatus = NEED_CONNECTION_SHADOWDECK
+                reportMessage(shadowDeckStatus)
+                return@launch
+            }
+            launcherBusy = true
+            shadowDeckStatus = "Установка ShadowDeck ${bundled.title}…"
+            adb.installBundledLauncher(
+                makeHome = makeHomeAfterInstall,
+                freezeStock = freezeStockLauncher
+            ).fold(
+                onSuccess = {
+                    shadowDeckStatus = it
+                    loadPackages()
+                },
+                onFailure = {
+                    shadowDeckStatus = "Не удалось установить ShadowDeck: " +
+                        (it.message ?: "неизвестная ошибка")
+                    reportError(it)
+                }
+            )
+            readShadowDeckState(keepStatus = true)
+            launcherBusy = false
+        }
+    }
+
+    fun makeShadowDeckHome() {
+        if (launcherBusy) return
+        if (!connected) {
+            shadowDeckStatus = NEED_CONNECTION_SHADOWDECK
+            reportMessage(shadowDeckStatus)
+            return
+        }
+        viewModelScope.launch {
+            launcherBusy = true
+            adb.makeShadowDeckHome().fold(
+                onSuccess = { shadowDeckStatus = it },
+                onFailure = {
+                    shadowDeckStatus = "Не удалось назначить главный экран: " +
+                        (it.message ?: "неизвестная ошибка")
+                    reportError(it)
+                }
+            )
+            readShadowDeckState(keepStatus = true)
+            launcherBusy = false
+        }
+    }
+
+    fun restoreStockLauncher() {
+        if (launcherBusy) return
+        if (!connected) {
+            shadowDeckStatus = NEED_CONNECTION_SHADOWDECK
+            reportMessage(shadowDeckStatus)
+            return
+        }
+        viewModelScope.launch {
+            launcherBusy = true
+            adb.restoreStockLauncher().fold(
+                onSuccess = { shadowDeckStatus = it },
+                onFailure = {
+                    shadowDeckStatus = "Не удалось вернуть стоковый лаунчер: " +
+                        (it.message ?: "неизвестная ошибка")
+                    reportError(it)
+                }
+            )
+            readShadowDeckState(keepStatus = true)
+            launcherBusy = false
+        }
+    }
+
+    fun checkShadowDeckUpdate() {
+        if (launcherBusy) return
+        viewModelScope.launch {
+            val bundled = adb.bundledLauncherInfo()
+            shadowDeckBundled = bundled?.title
+            if (bundled == null) {
+                shadowDeckStatus = NO_BUNDLED_LAUNCHER
+                reportMessage(shadowDeckStatus)
+                return@launch
+            }
+            if (!connected) {
+                shadowDeckStatus = NEED_CONNECTION_SHADOWDECK
+                reportMessage(shadowDeckStatus)
+                return@launch
+            }
+            launcherBusy = true
+            adb.checkShadowDeckUpdate().fold(
+                onSuccess = { shadowDeckStatus = it },
+                onFailure = {
+                    shadowDeckStatus = "Не удалось проверить версию: " +
+                        (it.message ?: "неизвестная ошибка")
+                    reportError(it)
+                }
+            )
+            readShadowDeckState(keepStatus = true)
+            launcherBusy = false
+        }
+    }
+
+    private fun refreshShadowDeck() {
+        viewModelScope.launch { readShadowDeckState() }
+    }
+
+    /**
+     * Перечитать вшитую и установленную версии.
+     *
+     * @param keepStatus не затирать статус, который только что выставила операция
+     */
+    private suspend fun readShadowDeckState(keepStatus: Boolean = false) {
+        val bundled = adb.bundledLauncherInfo()
+        shadowDeckBundled = bundled?.title
+        if (bundled == null) {
+            shadowDeckInstalled = null
+            if (!keepStatus) shadowDeckStatus = NO_BUNDLED_LAUNCHER
+            return
+        }
+        if (!connected) {
+            shadowDeckInstalled = null
+            if (!keepStatus) {
+                shadowDeckStatus = "Подключитесь к ТВ, чтобы увидеть установленную версию ShadowDeck"
+            }
+            return
+        }
+        val installed = adb.installedLauncherInfo()
+        shadowDeckInstalled = installed?.title
+        if (keepStatus) return
+        shadowDeckStatus = when {
+            installed == null ->
+                "ShadowDeck на ТВ не установлен. Вшитая версия: ${bundled.title}"
+            installed.versionCode > bundled.versionCode ->
+                "На ТВ новее: ${installed.title} против ${bundled.title} — понижать не будем"
+            installed.versionCode == bundled.versionCode ->
+                "На ТВ та же версия: ${installed.title}"
+            else ->
+                "На ТВ ${installed.title}, в сборке ${bundled.title} — можно обновить"
         }
     }
 

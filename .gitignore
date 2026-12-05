@@ -2,6 +2,8 @@
 .gradle/
 build/
 app/build/
+# Кэш Kotlin 2.x: появляется в корне проекта после сборки
+.kotlin/
 
 # Локальная конфигурация
 local.properties
@@ -19,6 +21,10 @@ captures/
 .cxx/
 *.apk
 *.keystore
+
+# Вшитый лаунчер ShadowDeck: бинарник не коммитим, его скачивает CI
+# (и локальная сборка — см. README, раздел про ShadowDeck).
+app/src/main/assets/shadowdeck.apk
 
 # Wrapper-скрипты нужны в репозитории (сам jar в CI не требуется,
 # скрипты умеют скачивать дистрибутив Gradle)

@@ -38,7 +38,7 @@
 
 | Что | Значение |
 |---|---|
-| Версия приложения | **1.5.4** / versionCode `10504` (дефолт локальной сборки; CI берёт из тега `vX.Y.Z`) |
+| Версия приложения | **1.5.5** / versionCode `10505` (дефолт локальной сборки; CI берёт из тега `vX.Y.Z`) |
 | package / namespace / applicationId | `com.example.tvadbmanager` |
 | Gradle | 8.7 |
 | AGP | 8.5.2 |
@@ -119,6 +119,7 @@ TvAdbManager/
    ├─ proguard-rules.pro           (infra)
    └─ src/main/
       ├─ AndroidManifest.xml       (infra)
+      ├─ assets/shadowdeck.apk     (бинарник вшитого лаунчера; в git не хранится)
       ├─ res/values/strings.xml    (infra)
       ├─ res/values/themes.xml     (infra)
       ├─ res/drawable/ic_launcher_app.xml (infra)
@@ -128,7 +129,8 @@ TvAdbManager/
          ├─ UpdateManager.kt       (core: проверка обновлений)
          ├─ MainActivity.kt        (ui)
          ├─ MousePadScreen.kt      (ui: вкладка «Мышь» — тачпад, кнопки, диагностика)
-         ├─ UiKit.kt               (ui: палитра, карточки, анимации — дизайн-система)
+         ├─ UiKit.kt               (ui: карточки, блоки, анимации — дизайн-система)
+         ├─ AppThemes.kt            (ui: пять тем, переключатель, хранение выбора)
          └─ TvAdbViewModel.kt      (ui)
 ```
 
@@ -175,6 +177,15 @@ data class AppEntry(
     val system: Boolean,
     val disabled: Boolean
 )
+
+// Версия APK — одна структура и для вшитого ShadowDeck, и для установленного на ТВ.
+data class LauncherApkInfo(
+    val packageName: String,
+    val versionCode: Long,
+    val versionName: String
+) {
+    val title: String   // "3.0.0 (сборка 1569)"
+}
 
 class AdbManager(private val context: Context) {
 
@@ -233,6 +244,19 @@ class AdbManager(private val context: Context) {
     ): Result<String>
     suspend fun pushFile(uri: Uri, remoteDir: String = "/sdcard/Download"): Result<String> // проверять SyncResult
 
+    // Вшитый ShadowDeck (assets/shadowdeck.apk, пакет com.slimbox.pulselauncher)
+    suspend fun bundledLauncherInfo(): LauncherApkInfo?   // null — в сборке нет APK
+    suspend fun installedLauncherInfo(
+        packageName: String = "com.slimbox.pulselauncher"
+    ): LauncherApkInfo?                                   // null — пакета на ТВ нет
+    suspend fun installBundledLauncher(
+        makeHome: Boolean,
+        freezeStock: Boolean
+    ): Result<String>                                     // pm install -r + (HOME) + (заморозка)
+    suspend fun makeShadowDeckHome(): Result<String>      // только set-home-activity
+    suspend fun restoreStockLauncher(): Result<String>    // pm enable стоковых + HOME + am start
+    suspend fun checkShadowDeckUpdate(): Result<String>   // человеческий текст сравнения версий
+
     // Инструменты
     suspend fun getDeviceStats(): DeviceStats
     fun localSubnetPrefix(): String
@@ -264,6 +288,38 @@ class AdbManager(private val context: Context) {
   и возвращать текст ошибки наружу. Временный файл удалять в `finally`.
 - `pushFile`: проверять `SyncResult`; `push(file, remotePath, mode = 0644)`
   (явный mode — не полагаться на `readMode`, он использует `unix:mode`).
+
+### Вшитый ShadowDeck: откуда APK и как ставится
+
+- Источник один: релиз `SoulShadow007/ShadowLauncher`
+  (`releases/latest/download/app-release.apk`). CI скачивает его в
+  `app/src/main/assets/shadowdeck.apk` **до** Gradle-шага в обоих job и падает, если файла
+  нет, он меньше 500 КБ или не zip/APK. В git бинарник не хранится (`.gitignore`).
+  Локальная сборка без файла собирается, но `bundledLauncherInfo()` вернёт `null`.
+- Версии читаются с двух сторон: вшитая — `PackageManager.getPackageArchiveInfo`
+  (через копию asset в `cacheDir`, `assets` — не файл), установленная — `dumpsys package
+  com.slimbox.pulselauncher` (`versionCode=` / `versionName=`). Любой сбой парсинга — `null`,
+  не исключение.
+- `installBundledLauncher`: asset → `cacheDir` → `push` в `/data/local/tmp/shadowdeck.apk`
+  (mode 0644) → `pm install -r` → разбор результата → `rm -f` временного файла в `finally`.
+  `Success` дополнительно проверяется `pm path <package>`: «Success» без пакета — ошибка.
+  Затем `makeHome` → `resolveActivity` + `cmd package set-home-activity` + HOME-интент,
+  и только после удачного set-home — `freezeStock` (`pm disable-user`). Обратный порядок
+  оставил бы ТВ без домашнего экрана.
+- Коды `pm install` переводятся в человеческий текст: `INSTALL_FAILED_VERSION_DOWNGRADE` —
+  «новее уже стоит, понижать нельзя, можно назначить главным»;
+  `INSTALL_FAILED_UPDATE_INCOMPATIBLE` — «другая подпись: удалите пакет на ТВ и поставьте
+  вшитый заново»; `INSTALL_FAILED_ALREADY_EXISTS` / `INSTALL_FAILED_INSUFFICIENT_STORAGE` —
+  свои подсказки; иначе показывается код и вывод `pm`. Подпись на телефоне отдельно **не**
+  сверяется: пакет ставится на ТВ, вердикт выдаёт Android.
+- `makeShadowDeckHome` не переустанавливает пакет: только HOME. Если ShadowDeck на ТВ нет —
+  внятная ошибка.
+- `restoreStockLauncher`: `pm path` отбирает реально установленные стоковые лаунчеры
+  (`com.google.android.tvlauncher`, `com.google.android.apps.tv.launcherx`,
+  `com.android.tv.launcher`), `pm enable` размораживает, `set-home-activity` назначает HOME,
+  HOME-интент запускает экран. Если ни одного нет — ошибка, а не тихий откат.
+- Обрыв связи и отсутствие пакета — не исключения, а `Result.failure` с текстом;
+  ViewModel показывает `exceptionOrNull()?.message`.
 - `uninstall`: `client.uninstall(pkg)` → `UninstallResult` с причиной.
 - `setEnabled(false)` — `pm disable-user --user 0 pkg`; `setEnabled(true)` — `pm enable pkg`.
   Успех определять по exitCode == 0 ИЛИ по тексту (`disabled`/`enabled`/`new state`),
@@ -425,6 +481,31 @@ fun reconnectNow()
   палец медленно уводил бы курсор. Хвост после остановки пальца — не больше 1–2 px.
 - Колесо — дробные «щелчки» с отправкой целых (без изменений).
 
+### Контракт ViewModel для ShadowDeck
+
+```kotlin
+val launcherBusy: Boolean          // уже был: общий флаг установки лаунчера
+val shadowDeckInstalled: String?   // "3.0.0 (сборка 1569)" или null
+val shadowDeckBundled: String?     // версия из assets/shadowdeck.apk или null
+val shadowDeckStatus: String       // человеческий статус: что на ТВ, что в сборке
+val makeHomeAfterInstall: Boolean  // prefs, default = true
+fun setMakeHomeAfterInstall(value: Boolean)
+fun installShadowDeck()
+fun makeShadowDeckHome()
+fun restoreStockLauncher()
+fun checkShadowDeckUpdate()
+```
+
+- Существующий API лаунчера сохранён: `installLauncher(uri)`, `launcherPackage`,
+  `onLauncherPackageChange`, `freezeStockLauncher`, `onFreezeStockLauncherChange`.
+- Нет вшитого APK → `shadowDeckStatus = «В этой сборке нет вшитого лаунчера»`, попытки
+  установки не начинаются. Нет связи → «Подключитесь к ТВ».
+- Установленная версия новее вшитой → не понижаем, статус объясняет и предлагает
+  «Сделать главным». Все ошибки — текстом из `exceptionOrNull()?.message`.
+- Состояние (`installed`/`bundled`) перечитывается при старте, после подключения и после
+  каждой операции; `shadowDeckBundled` известен и без ТВ.
+- `:ui` только рисует по этим полям и зовёт методы; логика версий и `pm` — здесь.
+
 ## Требования к UI (`ui`)
 
 - `TvAdbViewModel : AndroidViewModel` — хранит `AdbManager`, переживает поворот,
@@ -452,16 +533,31 @@ fun reconnectNow()
      `@OptIn(ExperimentalLayoutApi::class)`) для групп кнопок — чтобы не переполнялись;
   9. хаптик на кнопках пульта (`LocalHapticFeedback`), пустое состояние у списка пакетов,
      `LazyColumn` c `key = { it.packageName }`.
-- Все строки интерфейса — по-русски, как в базе. Тёмная тема сохраняется.
+- Все строки интерфейса — по-русски, как в базе. Выбранная тема сохраняется между запусками.
 - Нельзя добавлять навигацию, библиотеки, разрешения.
 
-### Дизайн-система и обвязка экрана (`ui`, 1.5.4)
+### Дизайн-система, темы и обвязка экрана (`ui`, 1.5.5)
 
-Внешний вид собран в `UiKit.kt` — единственном месте, где живут палитра, типографика,
-скругления и готовые блоки; экраны берут их оттуда, а не задают стили по месту.
+Внешний вид собран в двух файлах: `AppThemes.kt` — темы и их хранение, `UiKit.kt` —
+типографика, скругления и готовые блоки. Экраны берут стили оттуда, а не задают по месту.
 
-- Палитра: графит (поверхности) + голубой акцент, тёмная тема — основная. Никаких
-  «случайных» `Color(0x...)` в экранах: только `TvColors` / `MaterialTheme.colorScheme`.
+- Темы (`AppThemes.kt`): `graphite` «Графит» (по умолчанию), `midnight` «Полночь»,
+  `emerald` «Изумруд», `flame` «Пламя», `light` «Светлая». Каждая — полный
+  `ColorScheme` Material 3 (23 роли заданы явно, `surfaceContainer*`/`surfaceDim`/
+  `surfaceBright`/`errorContainer`/`inverse*` выводятся смешиванием через `lerp`),
+  поэтому базовые фиолетовые цвета M3 не протекают ни в один элемент.
+- Никаких «случайных» `Color(0x...)` в экранах: только `MaterialTheme.colorScheme`.
+  Хардкод палитры (`TvColors`, `AppDarkColors`, `AppBackgroundTop/Bottom`) удалён;
+  фон экрана — градиент из `background` + `primaryContainer`.
+- `TvAdbTheme(themeId)` оборачивает весь интерфейс и на каждой смене темы обновляет
+  системные панели через `applyWindowChrome` (фон окна, статус-бар, навбар, светлые/
+  тёмные иконки по `luminance()`), без новых библиотек.
+- Хранение выбора: `AppThemeStore` — `SharedPreferences` `tvmouse_ui`, ключ `theme_id`.
+  Читается в `MainActivity.onCreate` до `setContent`, поэтому сохранённая тема
+  открывается без вспышки дефолтной.
+- Переключатель: карточка «Оформление» (`ThemePickerCard`) первым блоком вкладки
+  «Фишки» — `FlowRow` свотчей с четырьмя живыми цветами темы, анимированными рамкой,
+  подложкой и масштабом, хаптик на выборе; применяется сразу.
 - Блоки: `AppCard`, `SectionCard`, `SectionHeader`, `StatusPill`, `EmptyState`,
   `OfflineNotice`, `ProgressLine`, `KeyValueRow`, `AppDimens`, `pressScale`.
 - Анимации: смена вкладок через `AnimatedContent` (fade + короткий сдвиг, 140–260 мс,
@@ -474,6 +570,10 @@ fun reconnectNow()
   на трёх вкладках.
 - Тачпад «Мыши» — крупная площадка (0.5 высоты экрана), карточка состояния в одну
   строку (устройство · режим · состояние), ползунок чувствительности с подписями.
+- Вкладка «APK»: плитка «Лаунчер» — ShadowDeck (установленная и вшитая версии,
+  основная кнопка «Установить» / «Обновить» / «Сделать главным», галочка
+  «Сделать главным после установки», «Вернуть стандартный лаунчер»).
+
 
 ## Definition of done
 

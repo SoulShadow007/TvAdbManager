@@ -75,6 +75,37 @@ jobs:
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
+      # Вшитый лаунчер ShadowDeck: APK едет внутрь нашего APK как assets/shadowdeck.apk.
+      # Скачиваем свежий релиз, а не коммитим бинарник. Если релиза/файла нет —
+      # падаем: релизная сборка обязана содержать лаунчер.
+      # GitHub Actions не умеет переиспользовать шаги между job, поэтому блок
+      # продублирован в debug и release — править нужно оба места.
+      - name: Fetch bundled ShadowDeck launcher
+        run: |
+          set -eu
+          ASSET_DIR=app/src/main/assets
+          ASSET="$ASSET_DIR/shadowdeck.apk"
+          mkdir -p "$ASSET_DIR"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o "$ASSET" \
+            "https://github.com/SoulShadow007/ShadowLauncher/releases/latest/download/app-release.apk"
+          SIZE=$(stat -c%s "$ASSET")
+          if [ "$SIZE" -lt 512000 ]; then
+            echo "::error::ShadowDeck APK слишком мал ($SIZE байт) — в релизе ShadowLauncher нет лаунчера?"
+            exit 1
+          fi
+          MAGIC=$(head -c 2 "$ASSET")
+          if [ "$MAGIC" != "PK" ]; then
+            echo "::error::shadowdeck.apk не zip/APK (первые байты: $MAGIC)"
+            exit 1
+          fi
+          if ! unzip -l "$ASSET" > /dev/null; then
+            echo "::error::shadowdeck.apk повреждён: zip-структура не читается"
+            exit 1
+          fi
+          echo "Вшитый ShadowDeck: $SIZE байт"
+          sha256sum "$ASSET"
+
       - name: Build debug APK
         run: ${{ env.GRADLE_CMD }} assembleDebug --stacktrace --no-daemon
 
@@ -178,6 +209,34 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "TVADB_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      # Тот же шаг, что в debug: релиз обязан нести вшитый лаунчер.
+      # Подробности и обоснование — в debug-job (блок «Fetch bundled ShadowDeck launcher»).
+      - name: Fetch bundled ShadowDeck launcher
+        run: |
+          set -eu
+          ASSET_DIR=app/src/main/assets
+          ASSET="$ASSET_DIR/shadowdeck.apk"
+          mkdir -p "$ASSET_DIR"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o "$ASSET" \
+            "https://github.com/SoulShadow007/ShadowLauncher/releases/latest/download/app-release.apk"
+          SIZE=$(stat -c%s "$ASSET")
+          if [ "$SIZE" -lt 512000 ]; then
+            echo "::error::ShadowDeck APK слишком мал ($SIZE байт) — в релизе ShadowLauncher нет лаунчера?"
+            exit 1
+          fi
+          MAGIC=$(head -c 2 "$ASSET")
+          if [ "$MAGIC" != "PK" ]; then
+            echo "::error::shadowdeck.apk не zip/APK (первые байты: $MAGIC)"
+            exit 1
+          fi
+          if ! unzip -l "$ASSET" > /dev/null; then
+            echo "::error::shadowdeck.apk повреждён: zip-структура не читается"
+            exit 1
+          fi
+          echo "Вшитый ShadowDeck: $SIZE байт"
+          sha256sum "$ASSET"
 
       - name: Build release APK
         env:

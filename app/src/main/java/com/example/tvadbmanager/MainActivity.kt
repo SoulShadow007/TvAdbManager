@@ -18,8 +18,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,6 +77,7 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -101,7 +104,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -110,6 +115,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -157,9 +163,23 @@ private val APP_TABS = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Тему читаем до первого кадра: окно и системные панели сразу в сохранённых
+        // цветах, поэтому при старте нет вспышки дефолтного графита.
+        val savedTheme = AppThemeStore.load(this)
+        applyWindowChrome(window, window.decorView, AppThemes.byId(savedTheme).scheme)
+
         setContent {
-            TvAdbTheme {
-                TvAdbScreen(vm = viewModel())
+            val context = LocalContext.current
+            var themeId by remember { mutableStateOf(savedTheme) }
+            TvAdbTheme(themeId = themeId) {
+                TvAdbScreen(
+                    vm = viewModel(),
+                    themeId = themeId,
+                    onThemeSelected = { id ->
+                        themeId = id
+                        AppThemeStore.save(context, id)
+                    }
+                )
             }
         }
     }
@@ -167,7 +187,11 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TvAdbScreen(vm: TvAdbViewModel) {
+fun TvAdbScreen(
+    vm: TvAdbViewModel,
+    themeId: String = AppThemes.Default.id,
+    onThemeSelected: (String) -> Unit = {}
+) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     // Ошибки показываем текстом из Result.failure(e).exceptionOrNull()?.message.
@@ -180,6 +204,9 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
     AppBackground {
         Scaffold(
             containerColor = Color.Transparent,
+            // Фон прозрачный (под ним градиент темы), поэтому цвет контента задаём явно:
+            // иначе текст вне карточек остался бы чёрным по умолчанию и пропал на тёмной теме.
+            contentColor = MaterialTheme.colorScheme.onBackground,
             topBar = { TvAdbTopBar(vm) },
             snackbarHost = {
                 SnackbarHost(snackbarHostState) { data ->
@@ -225,7 +252,7 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
                             1 -> MouseTab(vm)
                             2 -> ApkTab(vm)
                             3 -> ShellTab(vm)
-                            else -> ToolsTab(vm)
+                            else -> ToolsTab(vm, themeId, onThemeSelected)
                         }
                     }
                 }
@@ -844,49 +871,12 @@ private fun ApkTab(vm: TvAdbViewModel) {
         item { SectionHeader("Лаунчер") }
 
         item {
-            AppCard {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(AppDimens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("Лаунчер с телефона", style = MaterialTheme.typography.titleSmall)
-                    OutlinedTextField(
-                        value = vm.launcherPackage,
-                        onValueChange = vm::onLauncherPackageChange,
-                        label = { Text("Package name (можно пустым)") },
-                        singleLine = true,
-                        enabled = !vm.launcherBusy,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = vm.freezeStockLauncher,
-                            onCheckedChange = vm::onFreezeStockLauncherChange,
-                            enabled = !vm.launcherBusy
-                        )
-                        Text("Заморозить стоковый лаунчер", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Button(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            launcherPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
-                        },
-                        enabled = !vm.launcherBusy && vm.connected,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (vm.launcherBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        Text(if (vm.launcherBusy) "Установка лаунчера…" else "Выбрать APK и сделать главным")
-                    }
-                    ProgressLine(visible = vm.launcherBusy)
+            LauncherCard(
+                vm = vm,
+                onPickLauncherFile = {
+                    launcherPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
                 }
-            }
+            )
         }
 
         item {
@@ -954,6 +944,270 @@ private fun ApkTab(vm: TvAdbViewModel) {
 
         items(filtered, key = { it.packageName }) { entry ->
             AppRow(vm, entry)
+        }
+    }
+}
+
+/** «3.0.0 (1569)» → [3, 0, 0, 1569]: версии сравниваем числами, а не строками. */
+private fun versionTokens(raw: String?): List<Int> =
+    raw.orEmpty()
+        .split(Regex("[^0-9]+"))
+        .mapNotNull { it.toIntOrNull() }
+
+/** <0 — установленная старее вшитой, >0 — новее, 0 — одинаковые (или обе неизвестны). */
+private fun compareVersions(installed: String?, bundled: String?): Int {
+    val left = versionTokens(installed)
+    val right = versionTokens(bundled)
+    for (index in 0 until maxOf(left.size, right.size)) {
+        val a = left.getOrElse(index) { 0 }
+        val b = right.getOrElse(index) { 0 }
+        if (a != b) return a.compareTo(b)
+    }
+    return 0
+}
+
+/**
+ * Плитка «Лаунчер» под ShadowDeck: одна основная кнопка, которая сама понимает,
+ * что делать — установить, обновить или назначить главным экраном.
+ *
+ * Версии не понижаем: если на ТВ стоит новее вшитой, кнопка предлагает только HOME.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LauncherCard(vm: TvAdbViewModel, onPickLauncherFile: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val scheme = MaterialTheme.colorScheme
+    val installed = vm.shadowDeckInstalled
+    val bundled = vm.shadowDeckBundled
+    val busy = vm.launcherBusy
+    val versionDelta = compareVersions(installed, bundled)
+    val actionEnabled = vm.connected && !busy
+    var advanced by remember { mutableStateOf(false) }
+
+    // Установка нужна, если на ТВ пусто или версия старее вшитой.
+    val installNeeded = installed == null || (bundled != null && versionDelta < 0)
+    val primaryLabel = when {
+        installed == null -> "Установить ShadowDeck"
+        installNeeded -> "Обновить ShadowDeck"
+        else -> "Сделать главным"
+    }
+    val primaryEnabled = actionEnabled && (installed != null || bundled != null)
+    val primaryAction: () -> Unit = {
+        if (installNeeded) vm.installShadowDeck() else vm.makeShadowDeckHome()
+    }
+
+    val stateText = when {
+        !vm.connected -> "Нет связи"
+        busy -> "Идёт установка"
+        installed == null -> "Не установлен"
+        installNeeded -> "Нужно обновить"
+        else -> "Готово"
+    }
+    val stateColor = when {
+        !vm.connected -> scheme.tertiary
+        busy -> scheme.primary
+        installed == null -> scheme.primary
+        installNeeded -> scheme.tertiary
+        else -> scheme.secondary
+    }
+
+    SectionCard(
+        title = "ShadowDeck",
+        icon = Icons.Default.Home,
+        trailing = { StatusPill(text = stateText, color = stateColor, pulsing = busy) }
+    ) {
+        Text(
+            text = "Рабочий стол и запуск приложений на ТВ. Пакет com.slimbox.pulselauncher.",
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant
+        )
+
+        AppCard(tonal = true) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                KeyValueRow("Установлено", installed ?: "нет")
+                KeyValueRow("В приложении", bundled ?: "нет вшитого APK")
+            }
+        }
+
+        if (vm.shadowDeckStatus.isNotBlank()) {
+            Text(
+                text = vm.shadowDeckStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurface.copy(alpha = 0.82f)
+            )
+        }
+
+        if (bundled == null) {
+            OfflineNotice(
+                "В этой сборке нет вшитого ShadowDeck: поставьте APK вручную или обновите приложение."
+            )
+        }
+
+        ProgressLine(visible = busy)
+
+        AnimatedVisibility(
+            visible = installNeeded && bundled != null,
+            enter = fadeIn(tween(durationMillis = 140)) + expandVertically(tween(durationMillis = 180)),
+            exit = fadeOut(tween(durationMillis = 120)) + shrinkVertically(tween(durationMillis = 160))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = actionEnabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.setMakeHomeAfterInstall(!vm.makeHomeAfterInstall)
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = vm.makeHomeAfterInstall,
+                    onCheckedChange = null,
+                    enabled = actionEnabled
+                )
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = "Сделать главным после установки",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        val primaryInteraction = remember { MutableInteractionSource() }
+        Button(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                primaryAction()
+            },
+            enabled = primaryEnabled,
+            shape = MaterialTheme.shapes.small,
+            interactionSource = primaryInteraction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = AppDimens.TapTarget)
+                .pressScale(primaryInteraction)
+        ) {
+            if (busy) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    imageVector = if (installNeeded) Icons.Default.UploadFile else Icons.Default.Home,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(if (busy) "Выполняю…" else primaryLabel)
+        }
+
+        OutlinedButton(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onPickLauncherFile()
+            },
+            enabled = actionEnabled,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = AppDimens.TapTarget)
+        ) {
+            Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Выбрать APK и сделать главным")
+        }
+
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.checkShadowDeckUpdate()
+                },
+                enabled = actionEnabled,
+                shape = MaterialTheme.shapes.small
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Проверить обновление ShadowDeck", style = MaterialTheme.typography.labelMedium)
+            }
+            OutlinedButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.restoreStockLauncher()
+                },
+                enabled = actionEnabled,
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, scheme.error.copy(alpha = 0.45f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Вернуть стандартный лаунчер", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+
+        TextButton(
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                advanced = !advanced
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(
+                imageVector = if (advanced) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Дополнительно: свой APK и заморозка", style = MaterialTheme.typography.labelMedium)
+        }
+
+        AnimatedVisibility(
+            visible = advanced,
+            enter = fadeIn(tween(durationMillis = 140)) + expandVertically(tween(durationMillis = 180)),
+            exit = fadeOut(tween(durationMillis = 120)) + shrinkVertically(tween(durationMillis = 160))
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = vm.launcherPackage,
+                    onValueChange = vm::onLauncherPackageChange,
+                    label = { Text("Package name (пусто — определится сам)") },
+                    singleLine = true,
+                    enabled = !busy,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !busy) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            vm.onFreezeStockLauncherChange(!vm.freezeStockLauncher)
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = vm.freezeStockLauncher,
+                        onCheckedChange = null,
+                        enabled = !busy
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text("Заморозить стоковый лаунчер", style = MaterialTheme.typography.bodySmall)
+                }
+                Text(
+                    text = "Заморозка отключает штатный лаунчер ТВ, чтобы тот не перехватывал кнопку Домой. " +
+                        "Возврат — кнопкой «Вернуть стандартный».",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
@@ -1181,7 +1435,11 @@ private fun ShellTab(vm: TvAdbViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun ToolsTab(vm: TvAdbViewModel) {
+private fun ToolsTab(
+    vm: TvAdbViewModel,
+    themeId: String,
+    onThemeSelected: (String) -> Unit
+) {
     val haptic = LocalHapticFeedback.current
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.pushFile(uri)
@@ -1192,6 +1450,9 @@ private fun ToolsTab(vm: TvAdbViewModel) {
         contentPadding = PaddingValues(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 8.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(AppDimens.CardGap)
     ) {
+        item { SectionHeader("Оформление") }
+        item { ThemePickerCard(currentId = themeId, onSelect = onThemeSelected) }
+
         item { SectionHeader("Сеть") }
         item { ScanCard(vm) }
 

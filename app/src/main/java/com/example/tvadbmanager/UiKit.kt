@@ -37,7 +37,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -46,6 +45,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -53,46 +54,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Тёмная палитра приложения: графитовые поверхности и один холодный акцент.
- *
- * Цвета живут здесь, а не в экранах: вкладки берут оттенки только из
- * `MaterialTheme.colorScheme`, поэтому новый экран не может «выпасть» из стиля.
- */
-private val AppDarkColors = darkColorScheme(
-    primary = Color(0xFF66D3FF),
-    onPrimary = Color(0xFF00202D),
-    primaryContainer = Color(0xFF123B4E),
-    onPrimaryContainer = Color(0xFFB8E9FF),
-    inversePrimary = Color(0xFF00658A),
-    secondary = Color(0xFF94E8C2),
-    onSecondary = Color(0xFF00382A),
-    secondaryContainer = Color(0xFF123A2E),
-    onSecondaryContainer = Color(0xFFB7F5DA),
-    tertiary = Color(0xFFFFC978),
-    onTertiary = Color(0xFF2E1A00),
-    tertiaryContainer = Color(0xFF40290A),
-    onTertiaryContainer = Color(0xFFFFDFAE),
-    background = Color(0xFF090D12),
-    onBackground = Color(0xFFE4EBF3),
-    surface = Color(0xFF111821),
-    onSurface = Color(0xFFE4EBF3),
-    surfaceVariant = Color(0xFF1A222D),
-    onSurfaceVariant = Color(0xFFA2AFBE),
-    inverseSurface = Color(0xFFE1E9F1),
-    inverseOnSurface = Color(0xFF0D1319),
-    outline = Color(0xFF3B4756),
-    outlineVariant = Color(0xFF232D39),
-    error = Color(0xFFFF7B86),
-    onError = Color(0xFF2F0004)
-)
-
-/** Верхний и нижний оттенок фонового градиента: разница barely visible, но экран «дышит». */
-private val AppBackgroundTop = Color(0xFF080C11)
-private val AppBackgroundBottom = Color(0xFF111A24)
-
-/** Типографика: крупнее заголовки, плотнее подписи, без разнобоя по вкладкам. */
-private val AppTypography = Typography(
+/** Типографика общая для всех тем: крупнее заголовки, плотнее подписи, без разнобоя по вкладкам. */
+internal val AppTypography = Typography(
     titleLarge = TextStyle(fontSize = 21.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold),
     titleMedium = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
     titleSmall = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
@@ -104,24 +67,14 @@ private val AppTypography = Typography(
     labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp)
 )
 
-/** Скругления: карточки 20 dp, кнопки 16 dp, чипы 12 dp — одна система, а не зоопарк. */
-private val AppShapes = Shapes(
+/** Скругления общие для всех тем: карточки 20 dp, кнопки 14 dp, чипы 10 dp — одна система. */
+internal val AppShapes = Shapes(
     extraSmall = RoundedCornerShape(10.dp),
     small = RoundedCornerShape(14.dp),
     medium = RoundedCornerShape(18.dp),
     large = RoundedCornerShape(22.dp),
     extraLarge = RoundedCornerShape(28.dp)
 )
-
-@Composable
-fun TvAdbTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = AppDarkColors,
-        typography = AppTypography,
-        shapes = AppShapes,
-        content = content
-    )
-}
 
 /** Общие размеры: один шаг отступов на все экраны. */
 internal object AppDimens {
@@ -132,13 +85,21 @@ internal object AppDimens {
     val CardShape = RoundedCornerShape(20.dp)
 }
 
-/** Фон приложения: мягкий вертикальный градиент вместо плоской заливки. */
+/**
+ * Фон приложения: мягкий вертикальный градиент от фона темы к её акцентной поверхности.
+ *
+ * Оба оттенка выводятся из `colorScheme`, поэтому каждая тема получает свой фон
+ * без единой ручной константы в экранах.
+ */
 @Composable
 internal fun AppBackground(content: @Composable BoxScope.() -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val top = scheme.background
+    val bottom = lerp(scheme.background, scheme.primaryContainer, if (scheme.background.luminance() > 0.5f) 0.45f else 0.30f)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(AppBackgroundTop, AppBackgroundBottom))),
+            .background(Brush.verticalGradient(listOf(top, bottom))),
         content = content
     )
 }
