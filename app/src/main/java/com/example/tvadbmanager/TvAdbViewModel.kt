@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import android.view.Surface
+import android.view.TextureView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -14,13 +16,19 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-/** Как вкладка «Мышь» превращает движение пальца в движение указателя. */
-enum class PointerMode(val title: String) {
-    /** Как на тачпаде ноутбука: курсор живёт отдельно, палец двигает его относительно. */
-    RELATIVE("Курсор"),
+/** Насколько готов инжектор мыши на ТВ. */
+enum class MouseState(val title: String) {
+    /** Нет подключения — двигать нечего. */
+    OFF("Нет связи"),
 
-    /** Как на тачскрине: палец попадает точно в точку экрана. */
-    ABSOLUTE("Тап")
+    /** Кладём dex на ТВ и ждём READY от процесса-инжектора. */
+    STARTING("Готовлю курсор…"),
+
+    /** Инжектор работает: ТВ двигает свой системный курсор. */
+    LIVE("Курсор на ТВ"),
+
+    /** Инжектор не поднялся — двигаем через `input`, это заметно медленнее. */
+    FALLBACK("Медленный режим")
 }
 
 /** Строка терминала: отправленная команда или её вывод. */
@@ -44,8 +52,17 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val PREFS = "tv_adb_prefs"
         const val KEY_LAST_IP = "last_ip"
+        const val KEY_SENSITIVITY = "sensitivity"
         const val DEFAULT_PORT = 5555
         const val MAX_TERMINAL_LINES = 400
+
+        /**
+         * Сколько «щелчков» колеса даёт жест по всей площадке.
+         *
+         * Три щелчка на полную площадку — это примерно строка-две списка на
+         * каждые пару миллиметров хода пальца, как на ноутбуке.
+         */
+        const val SCROLL_STEP_PER_SCREEN = 3f
     }
 
     private val prefs = application.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -146,6 +163,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                     toolsStatus = null
                     // Если вкладка «Мышь» уже открыта, поток экрана перезапускаем на новом соединении
                     attachedSurface?.let { startVideo(it) }
+                    // Мышь поднимаем сразу: курсор нужен на ТВ, а не на телефоне
+                    startMouse()
                 },
                 onFailure = { error ->
                     connected = false
@@ -160,6 +179,9 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         stopScreen()
+        stopMouse()
+        mouseState = MouseState.OFF
+        mouseStatus = null
         screenState = ScreenState.IDLE
         screenMessage = null
         adb.disconnect()
@@ -794,6 +816,9 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                 "Отправлено: $command (${result.output.take(120)})"
             }
             // после reboot связь обрывается в любом случае
+            stopMouse()
+            mouseState = MouseState.OFF
+            mouseStatus = null
             adb.disconnect()
             connected = false
             deviceName = null
@@ -805,15 +830,38 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     // ------------------------------------------------------------ мышь и экран
 
-    var pointerMode by mutableStateOf(PointerMode.RELATIVE)
+    var mouseState by mutableStateOf(MouseState.OFF)
         private set
 
-    /** Позиция курсора в долях экрана ТВ: 0..1 по каждой оси. */
+    /** Пояснение к состоянию мыши: причина отказа или разрешение экрана ТВ. */
+    var mouseStatus by mutableStateOf<String?>(null)
+        private set
+
+    /** Чувствительность тачпада: 1.6 — палец через всю площадку ≈ полтора экрана ТВ. */
+    var sensitivity by mutableStateOf(prefs.getFloat(KEY_SENSITIVITY, 1.6f))
+        private set
+
+    fun updateSensitivity(value: Float) {
+        sensitivity = value.coerceIn(0.5f, 3.5f)
+        prefs.edit().putFloat(KEY_SENSITIVITY, sensitivity).apply()
+    }
+
+    private var mouseInjector: MouseInjector? = null
+
+    /** Где сейчас указатель на экране ТВ, в долях экрана: по этому рисуется курсор. */
     var cursorX by mutableStateOf(0.5f)
         private set
 
     var cursorY by mutableStateOf(0.5f)
         private set
+
+    private var cursorSentAt = 0L
+
+    /** Позиция для запасного режима: `input mouse` принимает абсолютные координаты. */
+    private var fallbackX = 0.5f
+    private var fallbackY = 0.5f
+    private var fallbackSentAt = 0L
+    private var scrollAccum = 0f
 
     var screenState by mutableStateOf(ScreenState.IDLE)
         private set
@@ -831,24 +879,26 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     var fallbackFrame by mutableStateOf<Bitmap?>(null)
         private set
 
-    /** Точка последнего клика — вспышка рисуется мгновенно, не дожидаясь ТВ. */
-    var clickX by mutableStateOf<Float?>(null)
-        private set
-
-    var clickY by mutableStateOf<Float?>(null)
-        private set
-
+    /** Счётчик кликов: по нему на трансляции вспыхивает кольцо вокруг курсора. */
     var clickTick by mutableStateOf(0)
         private set
 
     private var stream: ScreenStream? = null
     private var poller: FramePoller? = null
     private var attachedSurface: Surface? = null
+    private var attachedOwner: TextureView? = null
 
-    /** Вызывается из слушателя TextureView, когда поверхность готова. */
-    fun attachScreen(surface: Surface) {
-        if (attachedSurface === surface) return
-        detachScreen()
+    /**
+     * Вызывается из слушателя TextureView, когда поверхность готова.
+     *
+     * Владелец важен: экран показывают две вкладки, и при переключении старая
+     * вьюха уходит уже после того, как новая заняла поверхность. Без этой
+     * проверки она гасила бы только что запущенный поток.
+     */
+    fun attachScreen(surface: Surface, owner: TextureView) {
+        if (attachedOwner === owner && attachedSurface === surface) return
+        releaseAttached()
+        attachedOwner = owner
         attachedSurface = surface
         if (!connected) {
             screenState = ScreenState.IDLE
@@ -858,11 +908,22 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         startVideo(surface)
     }
 
-    /** Полное освобождение: вызывается, когда вкладка «Мышь» ушла с экрана. */
+    /** Полное освобождение: вызывается, когда вкладка с трансляцией ушла с экрана. */
+    fun detachScreen(owner: TextureView) {
+        if (attachedOwner !== owner) return
+        releaseAttached()
+    }
+
+    /** Освобождение без владельца: используется при уничтожении ViewModel. */
     fun detachScreen() {
+        releaseAttached()
+    }
+
+    private fun releaseAttached() {
         stopScreen()
         attachedSurface?.release()
         attachedSurface = null
+        attachedOwner = null
         fallbackFrame = null
         screenState = ScreenState.IDLE
         screenMessage = null
@@ -924,70 +985,161 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun choosePointerMode(mode: PointerMode) {
-        pointerMode = mode
-    }
-
-    /** Сдвиг курсора в долях экрана: двигается указатель, а не содержимое ТВ. */
-    fun moveCursorBy(dx: Float, dy: Float) {
-        cursorX = (cursorX + dx).coerceIn(0f, 1f)
-        cursorY = (cursorY + dy).coerceIn(0f, 1f)
-    }
-
-    fun placeCursor(normalizedX: Float, normalizedY: Float) {
-        cursorX = normalizedX.coerceIn(0f, 1f)
-        cursorY = normalizedY.coerceIn(0f, 1f)
-    }
-
-    fun click() {
-        clickAt(cursorX, cursorY)
-    }
-
-    fun clickAt(normalizedX: Float, normalizedY: Float) {
-        val x = normalizedX.coerceIn(0f, 1f)
-        val y = normalizedY.coerceIn(0f, 1f)
-        cursorX = x
-        cursorY = y
-        clickX = x
-        clickY = y
-        clickTick += 1
-        if (!requireConnection()) return
+    /**
+     * Поднимает инжектор мыши на ТВ.
+     *
+     * Если он почему-то не запустился, вкладка не ломается: переходим на `input`,
+     * который умеет то же самое, только заметно медленнее.
+     */
+    private fun startMouse() {
+        stopMouse()
+        mouseState = MouseState.STARTING
+        mouseStatus = null
+        // Инжектор стартует с центра экрана — курсор сразу показываем там же
+        cursorX = 0.5f
+        cursorY = 0.5f
         viewModelScope.launch {
-            adb.sendTap(x, y).onFailure { reportError(it) }
+            adb.startMouseInjector(onCursor = ::onInjectorCursor).fold(
+                onSuccess = { injector ->
+                    mouseInjector = injector
+                    mouseState = MouseState.LIVE
+                    mouseStatus = "ТВ ${injector.screenWidth}×${injector.screenHeight}"
+                },
+                onFailure = { error ->
+                    mouseState = MouseState.FALLBACK
+                    mouseStatus = error.message?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Инжектор не запустился, шлю через input"
+                }
+            )
         }
     }
 
-    fun longPress() {
-        val x = cursorX
-        val y = cursorY
-        clickX = x
-        clickY = y
+    /**
+     * Позиция указателя с ТВ.
+     *
+     * Приходит из потока чтения инжектора, то есть не с главного потока:
+     * писать в состояние Compose из другого потока можно, но лишние кадры
+     * (до 125 событий в секунду) всё равно не нужны — ограничиваем 60 в секунду.
+     */
+    private fun onInjectorCursor(x: Int, y: Int) {
+        val injector = mouseInjector ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - cursorSentAt < 16L) return
+        cursorSentAt = now
+        cursorX = (x.toFloat() / injector.screenWidth).coerceIn(0f, 1f)
+        cursorY = (y.toFloat() / injector.screenHeight).coerceIn(0f, 1f)
+    }
+
+    private fun stopMouse() {
+        mouseInjector?.close()
+        mouseInjector = null
+        fallbackX = 0.5f
+        fallbackY = 0.5f
+        cursorX = 0.5f
+        cursorY = 0.5f
+        scrollAccum = 0f
+    }
+
+    // ---------------------------------------------------------------- тачпад
+
+    /** Движение пальца по площадке: dx/dy — доля её ширины и высоты. */
+    fun touchpadMove(dxFrac: Float, dyFrac: Float) {
+        val injector = mouseInjector
+        if (injector != null) {
+            // В пиксели экрана ТВ: тачпад и телевизор живут в разных масштабах
+            injector.move(
+                dxFrac * injector.screenWidth * sensitivity,
+                dyFrac * injector.screenHeight * sensitivity
+            )
+            return
+        }
+        if (mouseState != MouseState.FALLBACK) return
+        fallbackX = (fallbackX + dxFrac * sensitivity).coerceIn(0f, 1f)
+        fallbackY = (fallbackY + dyFrac * sensitivity).coerceIn(0f, 1f)
+        cursorX = fallbackX
+        cursorY = fallbackY
+        // `input` — отдельный процесс на ТВ, поэтому чаще 10 раз в секунду не шлём
+        val now = SystemClock.elapsedRealtime()
+        if (now - fallbackSentAt < 100L) return
+        fallbackSentAt = now
+        val x = (fallbackX * adb.screenWidth).toInt()
+        val y = (fallbackY * adb.screenHeight).toInt()
+        viewModelScope.launch { adb.sendMouseHover(x, y) }
+    }
+
+    /** Досылает остаток накопленного движения — вызывается, когда палец оторвался. */
+    fun touchpadSettle() {
+        mouseInjector?.flush()
+    }
+
+    /** Клик в текущей точке указателя: палец тапнул по площадке. */
+    fun touchpadClick() {
         clickTick += 1
         if (!requireConnection()) return
+        val injector = mouseInjector
+        if (injector != null) {
+            injector.click()
+            return
+        }
+        // Инжектор ещё поднимается: абсолютный тап по центру был бы ложным кликом
+        if (mouseState != MouseState.FALLBACK) return
+        val x = fallbackX
+        val y = fallbackY
+        viewModelScope.launch { adb.sendTap(x, y).onFailure { reportError(it) } }
+    }
+
+    /** Палец задержался на площадке — берём кнопку мыши, чтобы тащить объект. */
+    fun touchpadPress() {
+        clickTick += 1
+        mouseInjector?.press()
+    }
+
+    fun touchpadRelease() {
+        mouseInjector?.release()
+    }
+
+    /**
+     * Сдвиг двумя пальцами.
+     *
+     * С инжектором это настоящее колесо мыши: список едет на столько, на сколько
+     * крутнули, и прямо во время жеста. Раньше накопленный сдвиг превращался в
+     * один свайп по отрыву пальца — отсюда и ощущение «прыжков».
+     */
+    fun touchpadScroll(dyFrac: Float) {
+        val injector = mouseInjector
+        if (injector != null) {
+            // Палец вверх (dy < 0) — содержимое вниз, как на ноутбуке
+            injector.scroll(dyFrac * SCROLL_STEP_PER_SCREEN * sensitivity)
+            return
+        }
+        scrollAccum = (scrollAccum + dyFrac).coerceIn(-0.6f, 0.6f)
+    }
+
+    fun touchpadScrollEnd() {
+        val accum = scrollAccum
+        scrollAccum = 0f
+        if (accum == 0f) return
+        if (!requireConnection()) return
+        // Свайп туда же, куда ушли пальцы: палец вверх — содержимое листается вниз
+        val from = (0.5f - accum / 2f).coerceIn(0.05f, 0.95f)
+        val to = (0.5f + accum / 2f).coerceIn(0.05f, 0.95f)
         viewModelScope.launch {
-            adb.sendLongPress(x, y).onFailure { reportError(it) }
+            adb.sendSwipe(0.5f, from, 0.5f, to, durationMs = 200).onFailure { reportError(it) }
         }
     }
 
-    /** Прокрутка списка: свайп по центру экрана. */
-    fun scroll(down: Boolean) {
+    /** Прокрутка кнопками — когда двух пальцев не хочется. */
+    fun scrollContent(down: Boolean) {
         if (!requireConnection()) return
         viewModelScope.launch {
             val result = if (down) {
-                adb.sendSwipe(0.5f, 0.28f, 0.5f, 0.72f, durationMs = 240)
-            } else {
+                // «Вниз» по содержимому = палец идёт вверх, как на тачскрине
                 adb.sendSwipe(0.5f, 0.72f, 0.5f, 0.28f, durationMs = 240)
+            } else {
+                adb.sendSwipe(0.5f, 0.28f, 0.5f, 0.72f, durationMs = 240)
             }
             result.onFailure { reportError(it) }
-        }
-    }
-
-    /** Свайп из точки A в точку B: перетаскивание, прокрутка слайдера и т.п. */
-    fun drag(fromX: Float, fromY: Float, toX: Float, toY: Float) {
-        if (!requireConnection()) return
-        viewModelScope.launch {
-            adb.sendSwipe(fromX, fromY, toX, toY, durationMs = 220)
-                .onFailure { reportError(it) }
         }
     }
 
@@ -1010,6 +1162,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         detachScreen()
+        // Сначала отпускаем инжектор: он держит exec-поток на ТВ
+        stopMouse()
         adb.close()
         super.onCleared()
     }

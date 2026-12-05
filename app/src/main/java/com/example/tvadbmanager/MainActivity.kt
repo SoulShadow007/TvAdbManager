@@ -11,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,8 +19,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -38,6 +37,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -74,6 +74,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -88,6 +89,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -110,6 +112,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -120,11 +123,13 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Коды клавиш Android (KeyEvent.KEYCODE_*), вынесены как числа, чтобы не тянуть android.view.
 private const val KEY_DPAD_UP = 19
@@ -141,6 +146,12 @@ private const val KEY_POWER = 26
 private const val KEY_MEDIA_PREVIOUS = 88
 private const val KEY_MEDIA_PLAY_PAUSE = 85
 private const val KEY_MEDIA_NEXT = 87
+
+/** Удержание на тачпаде, после которого нажатие превращается в перетаскивание. */
+private const val LONG_PRESS_MS = 500L
+
+/** «Без таймаута» для withTimeoutOrNull: ждём следующее событие сколько нужно. */
+private const val NO_TIMEOUT_MS = 600_000L
 
 private val SHELL_PRESETS = listOf(
     "wm size",
@@ -192,16 +203,33 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
                                 Text("Обновление", color = MaterialTheme.colorScheme.primary)
                             }
                         }
-                        Text(
-                            text = if (vm.connected) "Подключено" else "Нет связи",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (vm.connected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(end = 12.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(end = 14.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (vm.connected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                        }
+                                    )
+                            )
+                            Text(
+                                text = if (vm.connected) "Подключено" else "Нет связи",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (vm.connected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                     }
                 )
             },
@@ -279,8 +307,52 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
 
 // ---------------------------------------------------------------- подключение
 
+/** Компактная строка подключённого устройства: имя, адрес и отключение. */
+@Composable
+private fun ConnectedBar(vm: TvAdbViewModel) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary)
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = vm.deviceName ?: "Устройство",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = vm.statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        TextButton(onClick = vm::disconnect) { Text("Отключить") }
+    }
+}
+
 @Composable
 private fun ConnectionPanel(vm: TvAdbViewModel) {
+    // Подключено: панель занимает одну строку, IP больше не нужен,
+    // и вкладкам остаётся почти весь экран
+    if (vm.connected) {
+        ConnectedBar(vm)
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -336,9 +408,11 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
 // ---------------------------------------------------------------------- мышь
 
 /**
- * Главное, чего не хватало прежнему тачпаду: видно экран и видно курсор.
- * Картинка идёт с самого ТВ, указатель живёт на телефоне и двигается без задержки,
- * а на ТВ уходит только само нажатие.
+ * Вкладка «Мышь».
+ *
+ * Сверху — живой экран ТВ с курсором, снизу — площадка тачпада. Экран здесь не
+ * для красоты: когда смотришь на приставку через телефон, только по трансляции
+ * видно, куда попал указатель и что вообще происходит на ТВ.
  */
 @Composable
 private fun MouseTab(vm: TvAdbViewModel) {
@@ -349,247 +423,325 @@ private fun MouseTab(vm: TvAdbViewModel) {
             .padding(horizontal = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ScreenStatusRow(vm)
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            ScreenArea(vm)
-        }
-        MouseControls(vm, haptic)
-    }
-}
-
-@Composable
-private fun ScreenStatusRow(vm: TvAdbViewModel) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        val text = when (vm.screenState) {
-            ScreenState.IDLE -> if (vm.connected) "Экран не подключён" else "Нет подключения к ТВ"
-            ScreenState.STARTING -> "Запускаю поток экрана…"
-            ScreenState.STREAMING -> "Живой экран · ${vm.videoWidth}×${vm.videoHeight}"
-            ScreenState.FALLBACK -> vm.screenMessage?.let { "Покадровый режим · $it" }
-                ?: "Покадровый режим (screenrecord недоступен)"
-            ScreenState.ERROR -> vm.screenMessage ?: "Поток экрана не запустился"
-        }
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            color = if (vm.screenState == ScreenState.ERROR) {
-                MaterialTheme.colorScheme.error
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            modifier = Modifier.weight(1f)
+        ScreenPreview(
+            vm = vm,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f),
+            showCursor = true
         )
-        if (vm.screenState == ScreenState.STARTING) {
-            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-        }
-        if (vm.screenState == ScreenState.ERROR || vm.screenState == ScreenState.FALLBACK) {
-            TextButton(onClick = vm::restartScreen, enabled = vm.connected) { Text("Повторить") }
-        }
+        Touchpad(vm, Modifier.weight(1f))
+        TouchpadFooter(vm, haptic)
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * Живой экран ТВ с курсором мыши поверх картинки.
+ *
+ * Курсор рисуем сами, а не ждём его из потока: экран приходит как видео, и
+ * системного указателя ТВ в этом видео может не быть (приложения на Android TV
+ * часто прячут его). Позиция берётся с ТВ — её присылает сам инжектор.
+ */
 @Composable
-private fun ScreenArea(vm: TvAdbViewModel) {
-    BoxWithConstraints(
-        modifier = Modifier.fillMaxSize(),
+private fun ScreenPreview(
+    vm: TvAdbViewModel,
+    modifier: Modifier = Modifier,
+    showCursor: Boolean
+) {
+    val ripple = remember { Animatable(0f) }
+    LaunchedEffect(vm.clickTick) {
+        if (vm.clickTick > 0) {
+            ripple.snapTo(1f)
+            ripple.animateTo(0f, tween(320))
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
-        // Считаем пропорции по реальному видео, чтобы координаты курсора совпадали с ТВ.
-        val aspect = when {
-            vm.videoWidth > 0 && vm.videoHeight > 0 ->
-                vm.videoWidth.toFloat() / vm.videoHeight.toFloat()
-            vm.fallbackFrame != null -> {
-                val frame = vm.fallbackFrame!!
-                frame.width.toFloat() / frame.height.toFloat()
+        VideoLayer(vm)
+        if (vm.screenState == ScreenState.FALLBACK) {
+            vm.fallbackFrame?.let { frame ->
+                Image(
+                    bitmap = frame.asImageBitmap(),
+                    contentDescription = "Экран ТВ",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
-            else -> 16f / 9f
         }
-        var fitWidth = maxWidth
-        var fitHeight = fitWidth / aspect
-        if (fitHeight > maxHeight) {
-            fitHeight = maxHeight
-            fitWidth = fitHeight * aspect
+        if (vm.screenState != ScreenState.STREAMING && vm.screenState != ScreenState.FALLBACK) {
+            Text(
+                text = when {
+                    !vm.connected -> "Нет подключения"
+                    vm.screenState == ScreenState.STARTING -> "Запускаю поток…"
+                    vm.screenState == ScreenState.ERROR -> vm.screenMessage ?: "Поток не запустился"
+                    else -> "Трансляция выключена"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
-        Box(
+        if (showCursor && vm.screenState == ScreenState.STREAMING) {
+            CursorOverlay(vm, ripple.value)
+        }
+
+        MouseStatePill(
+            vm = vm,
             modifier = Modifier
-                .size(fitWidth, fitHeight)
-                .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-                .pointerInput(vm.pointerMode) {
-                    val gain = 1.8f
-                    val slopPx = 10.dp.toPx()
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var movedPx = 0f
-                        var last = down.position
-                        if (vm.pointerMode == PointerMode.ABSOLUTE) {
-                            vm.placeCursor(
-                                down.position.x / size.width,
-                                down.position.y / size.height
-                            )
-                        }
-                        var done = false
-                        while (!done) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id }
-                            if (change == null) {
-                                done = true
-                                continue
-                            }
-                            if (!change.pressed) {
-                                done = true
-                                continue
-                            }
-                            val delta = change.position - last
-                            movedPx += delta.getDistance()
-                            // Новое положение курсора считаем только после «мёртвой зоны»:
-                            // иначе мелкий дрожь пальца сдвигала бы указатель при клике.
-                            if (vm.pointerMode == PointerMode.RELATIVE && movedPx > slopPx) {
-                                vm.moveCursorBy(
-                                    delta.x / size.width * gain,
-                                    delta.y / size.height * gain
-                                )
-                            }
-                            last = change.position
-                            change.consume()
-                        }
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+        )
 
-                        val toX = (last.x / size.width).coerceIn(0f, 1f)
-                        val toY = (last.y / size.height).coerceIn(0f, 1f)
-                        if (movedPx <= slopPx) {
-                            if (vm.pointerMode == PointerMode.ABSOLUTE) {
-                                vm.clickAt(toX, toY)
-                            } else {
-                                vm.click()
-                            }
-                        } else if (vm.pointerMode == PointerMode.ABSOLUTE) {
-                            vm.drag(
-                                (down.position.x / size.width).coerceIn(0f, 1f),
-                                (down.position.y / size.height).coerceIn(0f, 1f),
-                                toX,
-                                toY
-                            )
-                        }
-                    }
-                }
-        ) {
-            VideoLayer(vm)
-            if (vm.screenState == ScreenState.FALLBACK) {
-                vm.fallbackFrame?.let { frame ->
-                    Image(
-                        bitmap = frame.asImageBitmap(),
-                        contentDescription = "Экран ТВ",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            }
-            CursorLayer(vm)
-            if (!vm.connected) {
-                Text(
-                    text = "Подключитесь к ТВ, чтобы увидеть экран",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+        if (vm.connected && vm.screenState != ScreenState.STREAMING) {
+            IconButton(
+                onClick = vm::restartScreen,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Перезапустить трансляцию",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
     }
 }
 
-/** TextureView выбран не случайно: в отличие от SurfaceView он не «прорезает» слой,
- *  поэтому курсор рисуется поверх картинки обычным Compose-канвасом. */
+/** Стрелка-курсор и вспышка клика в точке указателя. */
 @Composable
-private fun VideoLayer(vm: TvAdbViewModel) {
-    val context = LocalContext.current
-    val texture = remember { TextureView(context) }
-
-    DisposableEffect(texture) {
-        val listener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                vm.attachScreen(Surface(st))
-            }
-
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
-
-            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                vm.detachScreen()
-                return true
-            }
-
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-        }
-        texture.surfaceTextureListener = listener
-        // Если поверхность уже готова, сигнала от системы не будет — подключаемся сразу
-        texture.surfaceTexture?.let { vm.attachScreen(Surface(it)) }
-        onDispose {
-            texture.surfaceTextureListener = null
-            vm.detachScreen()
-        }
-    }
-
-    AndroidView(factory = { texture }, modifier = Modifier.fillMaxSize())
-}
-
-@Composable
-private fun CursorLayer(vm: TvAdbViewModel) {
-    // Вспышка на нажатии: ответ ТВ приходит через 150–300 мс, а отклик нужен сразу
-    val ripple = remember { Animatable(0f) }
-    LaunchedEffect(vm.clickTick) {
-        if (vm.clickTick > 0) {
-            ripple.snapTo(1f)
-            ripple.animateTo(0f, tween(360))
-        }
-    }
-
+private fun CursorOverlay(vm: TvAdbViewModel, flash: Float) {
+    val x = vm.cursorX
+    val y = vm.cursorY
+    val arrow = Color.White
+    val outline = Color.Black
     Canvas(Modifier.fillMaxSize()) {
-        val px = 1.dp.toPx()
-        val cx = vm.cursorX * size.width
-        val cy = vm.cursorY * size.height
-        val clickX = vm.clickX
-        val clickY = vm.clickY
+        val px = x * size.width
+        val py = y * size.height
+        val unit = 1.5.dp.toPx()
 
-        if (clickX != null && clickY != null && ripple.value > 0.01f) {
+        if (flash > 0.01f) {
             drawCircle(
-                color = Color.White.copy(alpha = 0.75f * ripple.value),
-                radius = (8f + 26f * (1f - ripple.value)) * px,
-                center = Offset(clickX * size.width, clickY * size.height),
-                style = Stroke(width = 2f * px)
+                color = arrow.copy(alpha = 0.5f * flash),
+                radius = (10f + 26f * (1f - flash)) * unit,
+                center = Offset(px, py),
+                style = Stroke(width = 2f * unit)
             )
         }
 
-        // Тень под указателем: белая стрелка иначе теряется на светлом интерфейсе ТВ
-        drawCircle(
-            color = Color.Black.copy(alpha = 0.35f),
-            radius = 11f * px,
-            center = Offset(cx + 5f * px, cy + 8f * px)
-        )
-
-        val arrow = Path().apply {
-            moveTo(cx, cy)
-            lineTo(cx, cy + 17f * px)
-            lineTo(cx + 4.3f * px, cy + 12.8f * px)
-            lineTo(cx + 6.9f * px, cy + 18.4f * px)
-            lineTo(cx + 9.6f * px, cy + 17.2f * px)
-            lineTo(cx + 7.0f * px, cy + 11.8f * px)
-            lineTo(cx + 12.2f * px, cy + 11.4f * px)
+        // Классическая стрелка: она не теряется на светлом и на тёмном кадре
+        val path = Path().apply {
+            moveTo(px, py)
+            lineTo(px, py + 17f * unit)
+            lineTo(px + 4.6f * unit, py + 12.8f * unit)
+            lineTo(px + 7.4f * unit, py + 18.8f * unit)
+            lineTo(px + 10.4f * unit, py + 17.3f * unit)
+            lineTo(px + 7.6f * unit, py + 11.3f * unit)
+            lineTo(px + 13.2f * unit, py + 11.3f * unit)
             close()
         }
-        drawPath(arrow, Color.White)
-        drawPath(arrow, Color.Black, style = Stroke(width = 1.2f * px))
+        drawPath(path, color = outline.copy(alpha = 0.45f), style = Stroke(width = 3.4f * unit))
+        drawPath(path, color = arrow)
+        drawPath(path, color = outline, style = Stroke(width = 1.1f * unit))
+    }
+}
+
+/** Компактная плашка: как именно сейчас двигается указатель. */
+@Composable
+private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
+    val accent = when (vm.mouseState) {
+        MouseState.LIVE -> MaterialTheme.colorScheme.primary
+        MouseState.STARTING -> MaterialTheme.colorScheme.secondary
+        MouseState.FALLBACK -> MaterialTheme.colorScheme.tertiary
+        MouseState.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.86f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Text(
+            text = vm.mouseState.title,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent
+        )
+        if (vm.mouseState == MouseState.STARTING) {
+            CircularProgressIndicator(modifier = Modifier.size(10.dp), strokeWidth = 1.5.dp)
+        }
+    }
+}
+
+/**
+ * Площадка тачпада.
+ *
+ * Жесты:
+ *  - палец по площадке — двигает указатель;
+ *  - тап — клик;
+ *  - задержал палец и повёл — перетаскивание (кнопка мыши зажата);
+ *  - два пальца — прокрутка.
+ */
+@Composable
+private fun Touchpad(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
+    val haptic = LocalHapticFeedback.current
+    var active by remember { mutableStateOf(false) }
+    val enabled = vm.connected
+    val borderColor = when {
+        !enabled -> MaterialTheme.colorScheme.outlineVariant
+        active -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(width = if (active) 2.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(20.dp))
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                val slopPx = 6.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+
+                    var movedPx = 0f
+                    var dragging = false
+                    var scrolling = false
+                    var last = down.position
+
+                    while (true) {
+                        // Пока палец лежит без движения — ждём: удержание включает
+                        // перетаскивание, поэтому замирание отличается от тапа по времени
+                        val waitLongPress = !dragging && !scrolling && movedPx <= slopPx
+                        val event = withTimeoutOrNull(if (waitLongPress) LONG_PRESS_MS else NO_TIMEOUT_MS) {
+                            awaitPointerEvent()
+                        }
+                        if (event == null) {
+                            if (!dragging) {
+                                dragging = true
+                                active = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                vm.touchpadPress()
+                            }
+                            continue
+                        }
+
+                        val alive = event.changes.filter { it.pressed }
+                        if (alive.isEmpty()) break
+
+                        // Средняя точка пальцев: по ней одинаково работают и один, и два пальца
+                        val current = alive.fold(Offset.Zero) { acc, change -> acc + change.position } /
+                            alive.size.toFloat()
+                        val delta = current - last
+                        last = current
+                        movedPx += delta.getDistance()
+                        alive.forEach { it.consume() }
+
+                        if (alive.size >= 2) {
+                            if (!scrolling) {
+                                scrolling = true
+                                active = false
+                                if (dragging) {
+                                    // Ушли в прокрутку вторым пальцем — кнопку отпускаем
+                                    dragging = false
+                                    vm.touchpadRelease()
+                                }
+                            }
+                            vm.touchpadScroll(delta.y / size.height)
+                        } else if (!scrolling) {
+                            if (movedPx > slopPx) active = true
+                            vm.touchpadMove(delta.x / size.width, delta.y / size.height)
+                        }
+                    }
+
+                    active = false
+                    when {
+                        scrolling -> vm.touchpadScrollEnd()
+                        dragging -> vm.touchpadRelease()
+                        movedPx <= slopPx -> {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            vm.touchpadClick()
+                        }
+                        else -> vm.touchpadSettle()
+                    }
+                }
+            }
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Mouse,
+                contentDescription = null,
+                tint = if (active) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                },
+                modifier = Modifier.size(36.dp)
+            )
+            Text(
+                text = if (enabled) "Площадка: ведите палец — стрелка на экране" else "Подключитесь к ТВ",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "тап — клик · задержать и вести — перетаскивание · два пальца — прокрутка",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                textAlign = TextAlign.Center
+            )
+        }
     }
 }
 
 @Composable
-private fun MouseControls(vm: TvAdbViewModel, haptic: HapticFeedback) {
+private fun TouchpadFooter(vm: TvAdbViewModel, haptic: HapticFeedback) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Скорость",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Slider(
+                value = vm.sensitivity,
+                onValueChange = vm::updateSensitivity,
+                valueRange = 0.5f..3.5f,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = String.format("%.1f×", vm.sensitivity),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -598,67 +750,147 @@ private fun MouseControls(vm: TvAdbViewModel, haptic: HapticFeedback) {
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    vm.click()
+                    vm.sendKey(KEY_BACK)
                 },
                 enabled = vm.connected,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Клик")
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Назад")
             }
             OutlinedButton(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    vm.longPress()
+                    vm.sendKey(KEY_HOME)
                 },
-                enabled = vm.connected
-            ) {
-                Text("Долгое")
-            }
-            OutlinedButton(onClick = { vm.scroll(false) }, enabled = vm.connected) {
-                Icon(
-                    Icons.Default.KeyboardArrowUp,
-                    contentDescription = "Прокрутить вверх",
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            OutlinedButton(onClick = { vm.scroll(true) }, enabled = vm.connected) {
-                Icon(
-                    Icons.Default.KeyboardArrowDown,
-                    contentDescription = "Прокрутить вниз",
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            FilterChip(
-                selected = vm.pointerMode == PointerMode.RELATIVE,
-                onClick = { vm.choosePointerMode(PointerMode.RELATIVE) },
-                label = { Text(PointerMode.RELATIVE.title) }
-            )
-            FilterChip(
-                selected = vm.pointerMode == PointerMode.ABSOLUTE,
-                onClick = { vm.choosePointerMode(PointerMode.ABSOLUTE) },
-                label = { Text(PointerMode.ABSOLUTE.title) }
-            )
-            Text(
-                text = if (vm.pointerMode == PointerMode.RELATIVE) {
-                    "Палец двигает курсор, как на тачпаде ноутбука; клик — там, где курсор."
-                } else {
-                    "Палец попадает точно в точку экрана ТВ; свайп — перетаскивание."
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                enabled = vm.connected,
                 modifier = Modifier.weight(1f)
-            )
+            ) {
+                Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Домой")
+            }
+            OutlinedButton(
+                onClick = { vm.scrollContent(false) },
+                enabled = vm.connected,
+                modifier = Modifier.size(52.dp),
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Прокрутить вверх")
+            }
+            OutlinedButton(
+                onClick = { vm.scrollContent(true) },
+                enabled = vm.connected,
+                modifier = Modifier.size(52.dp),
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Прокрутить вниз")
+            }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** TextureView выбран не случайно: в отличие от SurfaceView он не «прорезает» слой, поэтому поверх картинки можно рисовать. */
+@Composable
+private fun VideoLayer(vm: TvAdbViewModel) {
+    val context = LocalContext.current
+    val texture = remember { TextureView(context) }
+
+    DisposableEffect(texture) {
+        val listener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                vm.attachScreen(Surface(st), texture)
+            }
+
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                vm.detachScreen(texture)
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+        }
+        texture.surfaceTextureListener = listener
+        // Если поверхность уже готова, сигнала от системы не будет — подключаемся сразу
+        texture.surfaceTexture?.let { vm.attachScreen(Surface(it), texture) }
+        onDispose {
+            texture.surfaceTextureListener = null
+            vm.detachScreen(texture)
+        }
+    }
+
+    AndroidView(factory = { texture }, modifier = Modifier.fillMaxSize())
+}
+
+/**
+ * Трансляция экрана ТВ для вкладки «Фишки»: та же картинка, что и во вкладке
+ * «Мышь», только квадратом в карточке и без курсора.
+ */
+@Composable
+private fun LiveScreenCard(vm: TvAdbViewModel) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Экран ТВ",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = when (vm.screenState) {
+                        ScreenState.STREAMING -> "${vm.videoWidth}×${vm.videoHeight}"
+                        ScreenState.STARTING -> "запуск…"
+                        ScreenState.FALLBACK -> "покадрово"
+                        ScreenState.ERROR -> "ошибка"
+                        ScreenState.IDLE -> "выключено"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            ScreenPreview(
+                vm = vm,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f),
+                showCursor = false
+            )
+            if (vm.screenState == ScreenState.ERROR || vm.screenState == ScreenState.FALLBACK) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = vm.screenMessage ?: "Поток экрана недоступен",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = vm::restartScreen, enabled = vm.connected) { Text("Повторить") }
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------- пульт
+
+/**
+ * Пульт. Каждая группа кнопок — отдельная карточка: так палец не промахивается
+ * между «громче» и «питание», и видно, что к чему относится.
+ */
 @Composable
 private fun RemoteTab(vm: TvAdbViewModel) {
     val haptic = LocalHapticFeedback.current
@@ -667,136 +899,204 @@ private fun RemoteTab(vm: TvAdbViewModel) {
         vm.sendKey(keyCode)
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    Column(Modifier.fillMaxSize()) {
+        // Экран сверху: по нему видно, куда попал фокус после нажатия
+        ScreenPreview(
+            vm = vm,
+            modifier = Modifier
+                .padding(start = 12.dp, end = 12.dp, top = 4.dp)
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f),
+            showCursor = false
+        )
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                SectionCard("Навигация") {
+                    DPad(vm, sendKey)
+                }
+            }
+            item {
+                SectionCard("Громкость") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PillKey(
+                            icon = Icons.AutoMirrored.Filled.VolumeDown,
+                            label = "Тише",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_VOLUME_DOWN) }
+                        PillKey(
+                            icon = Icons.AutoMirrored.Filled.VolumeUp,
+                            label = "Громче",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_VOLUME_UP) }
+                        PillKey(
+                            icon = Icons.AutoMirrored.Filled.VolumeOff,
+                            label = "Mute",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_VOLUME_MUTE) }
+                    }
+                }
+            }
+            item {
+                SectionCard("Медиа") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PillKey(
+                            icon = Icons.Default.FastRewind,
+                            label = "Пред.",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_MEDIA_PREVIOUS) }
+                        PillKey(
+                            icon = Icons.Default.PlayArrow,
+                            label = "Пауза",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_MEDIA_PLAY_PAUSE) }
+                        PillKey(
+                            icon = Icons.Default.FastForward,
+                            label = "След.",
+                            enabled = vm.connected,
+                            modifier = Modifier.weight(1f)
+                        ) { sendKey(KEY_MEDIA_NEXT) }
+                    }
+                }
+            }
+            item {
+                SectionCard("Питание") {
+                    PillKey(
+                        icon = Icons.Default.PowerSettingsNew,
+                        label = "Выключить или разбудить ТВ",
+                        enabled = vm.connected,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { sendKey(KEY_POWER) }
+                }
+            }
+            item {
+                SectionCard("Текст на ТВ") {
+                    TextSection(vm)
+                }
+            }
+        }
+    }
+}
+
+/** Крестовина с крупной кнопкой OK: основные кнопки ТВ-пульта в одном месте. */
+@Composable
+private fun DPad(vm: TvAdbViewModel, sendKey: (Int) -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
+        DPadKey(Icons.Default.KeyboardArrowUp, "Вверх", vm.connected) { sendKey(KEY_DPAD_UP) }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DPadKey(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Влево", vm.connected) {
+                sendKey(KEY_DPAD_LEFT)
+            }
+            FilledTonalButton(
+                onClick = { sendKey(KEY_DPAD_CENTER) },
+                enabled = vm.connected,
+                shape = CircleShape,
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(78.dp)
+            ) {
+                Text("OK", style = MaterialTheme.typography.titleMedium)
+            }
+            DPadKey(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Вправо", vm.connected) {
+                sendKey(KEY_DPAD_RIGHT)
+            }
+        }
+        DPadKey(Icons.Default.KeyboardArrowDown, "Вниз", vm.connected) { sendKey(KEY_DPAD_DOWN) }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PillKey(Icons.AutoMirrored.Filled.ArrowBack, "Назад", vm.connected) { sendKey(KEY_BACK) }
+            PillKey(Icons.Default.Home, "Домой", vm.connected) { sendKey(KEY_HOME) }
+        }
+    }
+}
+
+/** Кнопка крестовины: крупная квадратная площадка, читается на ощупь. */
+@Composable
+private fun DPadKey(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
+        contentPadding = PaddingValues(0.dp),
+        modifier = Modifier.size(64.dp)
+    ) {
+        Icon(icon, contentDescription = label, modifier = Modifier.size(30.dp))
+    }
+}
+
+/** Кнопка с иконкой и подписью — для громкости, медиа и питания. */
+@Composable
+private fun PillKey(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        modifier = modifier
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Карточка-секция: заголовок мелким шрифтом и содержимое с одинаковыми отступами. */
+@Composable
+private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             Text(
-                text = "Живой экран и курсор — на вкладке «Мышь».",
+                text = title.uppercase(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            content()
         }
-
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    IconButton(onClick = { sendKey(KEY_DPAD_UP) }, enabled = vm.connected) {
-                        Icon(
-                            Icons.Default.KeyboardArrowUp,
-                            contentDescription = "Вверх",
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(24.dp)
-                    ) {
-                        IconButton(onClick = { sendKey(KEY_DPAD_LEFT) }, enabled = vm.connected) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                                contentDescription = "Влево",
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = { sendKey(KEY_DPAD_CENTER) },
-                            enabled = vm.connected
-                        ) {
-                            Text("OK")
-                        }
-                        IconButton(onClick = { sendKey(KEY_DPAD_RIGHT) }, enabled = vm.connected) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = "Вправо",
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-                    }
-                    IconButton(onClick = { sendKey(KEY_DPAD_DOWN) }, enabled = vm.connected) {
-                        Icon(
-                            Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Вниз",
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(onClick = { sendKey(KEY_BACK) }, enabled = vm.connected) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Назад")
-                }
-                OutlinedButton(onClick = { sendKey(KEY_HOME) }, enabled = vm.connected) {
-                    Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Домой")
-                }
-                OutlinedButton(onClick = { sendKey(KEY_VOLUME_DOWN) }, enabled = vm.connected) {
-                    Icon(Icons.AutoMirrored.Filled.VolumeDown, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Тише")
-                }
-                OutlinedButton(onClick = { sendKey(KEY_VOLUME_UP) }, enabled = vm.connected) {
-                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Громче")
-                }
-                OutlinedButton(onClick = { sendKey(KEY_VOLUME_MUTE) }, enabled = vm.connected) {
-                    Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Mute")
-                }
-            }
-        }
-
-        item {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(onClick = { sendKey(KEY_MEDIA_PREVIOUS) }, enabled = vm.connected) {
-                    Icon(Icons.Default.FastRewind, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Пред.")
-                }
-                FilledTonalButton(onClick = { sendKey(KEY_MEDIA_PLAY_PAUSE) }, enabled = vm.connected) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Пауза")
-                }
-                FilledTonalButton(onClick = { sendKey(KEY_MEDIA_NEXT) }, enabled = vm.connected) {
-                    Icon(Icons.Default.FastForward, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("След.")
-                }
-                FilledTonalButton(onClick = { sendKey(KEY_POWER) }, enabled = vm.connected) {
-                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Питание")
-                }
-            }
-        }
-
-        item { TextSection(vm) }
     }
 }
+
 
 @Composable
 private fun TextSection(vm: TvAdbViewModel) {
@@ -1167,6 +1467,7 @@ private fun ToolsTab(vm: TvAdbViewModel) {
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item { LiveScreenCard(vm) }
         item { ScanCard(vm) }
         item { StatsCard(vm) }
         item { ScreenshotCard(vm) }

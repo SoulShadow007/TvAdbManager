@@ -107,6 +107,9 @@ TvAdbManager/
 ├─ gradle.properties               (infra)
 ├─ gradle/wrapper/gradle-wrapper.properties (infra)
 ├─ .github/workflows/build.yml     (infra)
+├─ tvmouse/                        (инжектор мыши для ТВ, не приложение)
+│  ├─ build.gradle.kts             (infra: компиляция в tvmouse.dex через d8)
+│  └─ src/main/java/com/example/tvmouse/MouseServer.java
 └─ app/
    ├─ build.gradle.kts             (infra)
    ├─ proguard-rules.pro           (infra)
@@ -118,6 +121,7 @@ TvAdbManager/
       └─ java/com/example/tvadbmanager/
          ├─ AdbManager.kt          (core)
          ├─ ScreenStream.kt        (core: живой экран H.264 + покадровый резерв)
+         ├─ MouseInjector.kt       (core: канал команд к инжектору на ТВ)
          ├─ UpdateManager.kt       (core: проверка обновлений)
          ├─ MainActivity.kt        (ui)
          └─ TvAdbViewModel.kt      (ui)
@@ -261,6 +265,33 @@ class AdbManager(private val context: Context) {
   поддержать отмену корутины (`ensureActive()` перед отправкой следующей пачки).
   Адрес сканировать как `localSubnetPrefix().<1..254>`.
 
+## Инжектор мыши на ТВ (`:tvmouse` + `MouseInjector`)
+
+`input tap` / `input mouse` на каждое событие — это новый процесс на ТВ (десятки
+миллисекунд), поэтому курсор дёргался и отставал. Мышь устроена как у scrcpy:
+
+1. `:tvmouse:dexTvmouse` компилирует `MouseServer.java` через `d8` в `tvmouse.dex`
+   (build-tools берутся из SDK, JVM — тот же, что запустил Gradle).
+2. APK везёт `tvmouse.dex` в `assets` (`sourceSets.main.assets.srcDir`).
+3. При подключении `AdbManager.startMouseInjector()` делает `push` dex и скрипта в
+   `/data/local/tmp`, поднимает `exec:sh /data/local/tmp/tvmouse.sh` и ждёт строку
+   `READY <w>x<h>` (таймаут 6 с).
+4. Команды идут построчно в stdin процесса:
+
+   | команда | смысл |
+   |---|---|
+   | `M dx dy` | сдвинуть указатель (пиксели экрана ТВ) |
+   | `D` / `U` | нажать / отпустить левую кнопку |
+   | `C` | клик (D + U) |
+   | `Q` | выход |
+
+5. События инжектятся как `SOURCE_MOUSE` + `ACTION_HOVER_MOVE`, поэтому указатель
+   рисует сам ТВ. `MouseInjector` склеивает движения по 8 мс: на ТВ уходят пачки,
+   а не каждое дрожание пальца.
+
+Отказ инжектора не ломает мышь: `MouseState.FALLBACK` переключает на
+`input mouse motionevent` и `input tap`, а причина видна в строке состояния вкладки.
+
 ## Требования к UI (`ui`)
 
 - `TvAdbViewModel : AndroidViewModel` — хранит `AdbManager`, переживает поворот,
@@ -274,10 +305,13 @@ class AdbManager(private val context: Context) {
   3. кнопка «Отключиться» + авто-заполнение последнего IP;
   4. у пакета — кнопки: запустить, заморозить/разморозить (по флагу `disabled`), удалить;
   5. удаление и заморозка стокового лаунчера — только через `AlertDialog` с подтверждением;
-  6. вкладка «Мышь» — живой экран ТВ (`screenrecord` → `MediaCodec` → `TextureView`) и видимый
-     курсор: палец двигает указатель локально, на ТВ уходит только клик; режимы «Курсор»
-     (относительный) и «Тап» (абсолютный); при недоступном `screenrecord` — покадровый резерв
-     `screencap -p`. Поток экрана идёт по отдельному ADB-соединению, чтобы не задерживать команды;
+  6. вкладка «Мышь» — **тачпад**, как на ноутбуке: палец двигает указатель относительно
+     (чувствительность настраивается), тап — клик, задержка + движение — перетаскивание,
+     два пальца — прокрутка. Экран ТВ транслируется НЕ на телефоне, а живёт на самом ТВ:
+     приложение шлёт настоящие события мыши, и Android TV рисует свой системный курсор.
+     Медленный путь `input tap`/`input mouse` остаётся только резервом, когда инжектор
+     не поднялся — это видно в строке состояния вкладки. Живой экран ТВ остаётся отдельной
+     карточкой на вкладке «Фишки» (по желанию), поток идёт по отдельному ADB-соединению;
   7. терминал — история как `SnapshotStateList<LogLine>` + `LazyColumn` (не одна строка
      с конкатенацией), кнопка «Очистить», копирование вывода;
   8. интерактивный скриншот — обновлять по кнопке/после паузы, а не на каждый тап;

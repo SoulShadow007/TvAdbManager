@@ -4,9 +4,19 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Инжектор мыши для ТВ (:tvmouse) собирается в tvmouse.dex, который APK везёт
+// в assets и по подключению кладёт на ТВ. Без него мышь работала бы через
+// `input`, а это новый процесс на каждое движение — курсор дёргается.
+val tvmouseProject = project(":tvmouse")
+val tvmouseDexDir = tvmouseProject.layout.buildDirectory.dir("generated/dex").get().asFile
+
 android {
     namespace = "com.example.tvadbmanager"
     compileSdk = 34
+
+    // Явно, а не «по умолчанию AGP»: на машинах сборки часто стоит только
+    // свежая revision build-tools, а AGP без этой строки требует ровно 34.0.0
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.example.tvadbmanager"
@@ -32,6 +42,17 @@ android {
                 storePassword = System.getenv("TVADB_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("TVADB_KEY_ALIAS")
                 keyPassword = System.getenv("TVADB_KEY_PASSWORD")
+            }
+        }
+        // В песочнице локальной сборки ~/.android недоступен, поэтому свой debug-ключ
+        // можно задать снаружи. В CI переменной нет — остаётся штатный ключ.
+        getByName("debug") {
+            val debugPath = System.getenv("TVADB_DEBUG_KEYSTORE")
+            if (debugPath != null && File(debugPath).isFile) {
+                storeFile = File(debugPath)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
             }
         }
     }
@@ -65,6 +86,9 @@ android {
         buildConfig = true
     }
 
+    // assets отдаёт модуль :tvmouse — там лежит готовый tvmouse.dex
+    sourceSets.getByName("main").assets.srcDir(tvmouseDexDir)
+
     packaging {
         resources {
             excludes += setOf(
@@ -95,4 +119,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("dev.mobile:dadb:2.0.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+// apk не может собраться раньше, чем появится assets/tvmouse.dex
+tasks.named("preBuild").configure {
+    dependsOn(":tvmouse:dexTvmouse")
 }

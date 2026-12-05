@@ -26,6 +26,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 // ---------- Модели (публичный контракт) ----------
 
@@ -80,6 +82,13 @@ private const val NO_CONNECTION = "Нет подключения к ТВ"
 private const val ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
 private const val ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 private const val REMOTE_SCREENSHOT = "/data/local/tmp/tv_screen.png"
+
+// Инжектор мыши: dex везём в assets, по подключению кладём на ТВ и запускаем.
+private const val MOUSE_DEX_ASSET = "tvmouse.dex"
+private const val REMOTE_MOUSE_DEX = "/data/local/tmp/tvmouse.dex"
+private const val REMOTE_MOUSE_SCRIPT = "/data/local/tmp/tvmouse.sh"
+private const val MOUSE_START_TIMEOUT_MS = 6000L
+private const val MOUSE_READY_PREFIX = "READY"
 
 // 420 == 0644. Явный mode обязателен: push() по умолчанию вызывает readMode(),
 // который читает "unix:mode" через java.nio.file и на Android вообще может бросить.
@@ -338,6 +347,78 @@ class AdbManager(private val context: Context) {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 ?: throw IllegalStateException("Кадр экрана не декодируется (${bytes.size} байт)")
         }
+    }
+
+    // ---------- Мышь ----------
+
+    /**
+     * Ставит на ТВ крошечный инжектор мыши и отдаёт живой канал к нему.
+     *
+     * Почему не `input tap`: это отдельный процесс на ТВ на каждое событие,
+     * десятки миллисекунд задержки, поэтому указатель дёргался и отставал.
+     * Инжектор запускается один раз и получает команды по stdin: события мыши
+     * уходят в InputManager напрямую, ТВ двигает свой системный курсор так же,
+     * как от настоящей USB-мыши.
+     *
+     * Требует adbd с сервисом `exec:` (Android 7+) — на Google TV он есть.
+     */
+    suspend fun startMouseInjector(
+        onCursor: (x: Int, y: Int) -> Unit = { _, _ -> }
+    ): Result<MouseInjector> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = dadb ?: throw IllegalStateException(NO_CONNECTION)
+
+            // dex крошечный, поэтому обновляем его при каждом подключении:
+            // после обновления приложения на ТВ не остаётся старая версия.
+            val dexFile = File(context.cacheDir, MOUSE_DEX_ASSET)
+            context.assets.open(MOUSE_DEX_ASSET).use { asset ->
+                dexFile.outputStream().use { output -> asset.copyTo(output) }
+            }
+            client.push(dexFile, REMOTE_MOUSE_DEX, PUSH_MODE, System.currentTimeMillis())
+
+            // Скрипт вместо длинной команды: в `exec:` кавычки пришлось бы
+            // экранировать дважды, а так ADB видит ровно "sh /data/local/tmp/tvmouse.sh".
+            val scriptFile = File(context.cacheDir, "tvmouse.sh")
+            scriptFile.writeText(
+                "CLASSPATH=$REMOTE_MOUSE_DEX exec app_process /system/bin " +
+                    "com.example.tvmouse.MouseServer $screenWidth $screenHeight\n"
+            )
+            client.push(scriptFile, REMOTE_MOUSE_SCRIPT, PUSH_MODE, System.currentTimeMillis())
+
+            val stream = client.open("exec:sh $REMOTE_MOUSE_SCRIPT")
+            val ready = readLineWithTimeout(stream, MOUSE_START_TIMEOUT_MS)
+            if (ready == null || !ready.startsWith(MOUSE_READY_PREFIX)) {
+                runCatching { stream.close() }
+                throw IllegalStateException(
+                    ready?.let { "Инжектор мыши на ТВ не запустился: $it" }
+                        ?: "Инжектор мыши не ответил за $MOUSE_START_TIMEOUT_MS мс"
+                )
+            }
+            // Дальше stdout читает сам инжектор: по нему приходит позиция курсора
+            MouseInjector(stream, screenWidth, screenHeight, onCursor)
+        }
+    }
+
+    /** Запасной путь без инжектора: hover-событие настоящей мыши через `input`. Медленно, но работает. */
+    suspend fun sendMouseHover(x: Int, y: Int): Result<Unit> =
+        runShellCommand("input mouse motionevent MOVE $x $y")
+
+    /** Читает строку с таймаутом: зависший exec-поток иначе держит подключение вечно. */
+    private fun readLineWithTimeout(stream: AdbStream, timeoutMs: Long): String? {
+        var line: String? = null
+        val latch = CountDownLatch(1)
+        Thread {
+            try {
+                line = stream.source.readUtf8Line()
+            } catch (_: Throwable) {
+            } finally {
+                latch.countDown()
+            }
+        }.apply {
+            isDaemon = true
+            name = "tvmouse-handshake"
+        }.start()
+        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) line else null
     }
 
     private fun escapeInputText(text: String): String {

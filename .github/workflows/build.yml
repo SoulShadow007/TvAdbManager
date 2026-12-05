@@ -2,8 +2,11 @@ name: Build
 
 on:
   push:
-    branches: [main, master]
+    # Собираем на любой ветке, а не только на main: иначе работа в ветке
+    # уезжает без единой проверки на GitHub и «сборки на гитхабе» просто нет.
+    branches: ['**']
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -26,11 +29,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # JDK раньше sdkmanager: он тоже java-приложение и без JDK в PATH не стартует.
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      # Раннер GitHub не гарантирует ровно те SDK-пакеты, что нужны проекту:
+      # compileSdk 34 и build-tools 36.0.0 ставим сами, иначе сборка умирает на
+      # «Failed to find Build Tools revision 36.0.0».
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          set -eu
+          sdkmanager --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_HOME=${ANDROID_HOME}"
 
       # Gradle 8.7 без обёртки: setup-gradle кладёт нужную версию в PATH.
       - name: Set up Gradle
@@ -69,11 +85,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # JDK раньше sdkmanager: он тоже java-приложение и без JDK в PATH не стартует.
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      # Раннер GitHub не гарантирует ровно те SDK-пакеты, что нужны проекту:
+      # compileSdk 34 и build-tools 36.0.0 ставим сами, иначе сборка умирает на
+      # «Failed to find Build Tools revision 36.0.0».
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          set -eu
+          sdkmanager --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_HOME=${ANDROID_HOME}"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
