@@ -13,6 +13,7 @@ import dadb.Dadb
 import dadb.InstallResult
 import dadb.SyncResult
 import dadb.UninstallResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -67,6 +68,32 @@ data class AppEntry(
     val disabled: Boolean
 )
 
+/**
+ * Чем поднялся указатель на ТВ и что об этом сообщил сам инжектор.
+ *
+ * Нужно для карточки «Диагностика»: режим (`uhid`/`uinput`/`hover`/`touch`), факты
+ * о правах и версии Android, которые телефон может прочитать только через shell.
+ */
+data class MouseStartup(
+    val mode: String,
+    val width: Int,
+    val height: Int,
+    /** Строки `INFO` из handshake — уже по-русски, их можно показывать как есть. */
+    val serverLines: List<String>,
+    /** Запущен ли инжектор через `su` (root-путь нужен на Android 7–9). */
+    val rooted: Boolean,
+    /**
+     * Пробовали ли вообще поднять инжектор через `su`. Бывает `true` при `rooted = false`:
+     * су запрашивали (курсора же не было), но прав не дали — диагностика не должна
+     * утверждать, что root не использовался.
+     */
+    val rootTried: Boolean,
+    val androidVersion: String,
+    val model: String,
+    val uhidNode: String,
+    val uinputNode: String
+)
+
 private const val NO_CONNECTION = "Нет подключения к ТВ"
 private const val ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
 private const val ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
@@ -75,8 +102,23 @@ private const val ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 private const val MOUSE_DEX_ASSET = "tvmouse.dex"
 private const val REMOTE_MOUSE_DEX = "/data/local/tmp/tvmouse.dex"
 private const val REMOTE_MOUSE_SCRIPT = "/data/local/tmp/tvmouse.sh"
-private const val MOUSE_START_TIMEOUT_MS = 6000L
+private const val REMOTE_MOUSE_ROOT_SCRIPT = "/data/local/tmp/tvmouse-root.sh"
+// Создание HID-устройства и его регистрация в InputReader не мгновенны: 6 с не хватало.
+private const val MOUSE_START_TIMEOUT_MS = 10000L
 private const val MOUSE_READY_PREFIX = "READY"
+
+// Сколько ждём ответ на проверку su: если висим, значит на ТВ запрос root.
+private const val ROOT_PROBE_TIMEOUT_MS = 4000L
+
+/** Коды отказа инжектора, при которых помогает перезапуск через root. */
+private val ROOT_HINT_CODES = setOf("uhid-perm", "uinput-perm", "inject-denied")
+
+/**
+ * Режимы без системного курсора. Инжектор в них жив и печатает `READY`, поэтому по
+ * одному «запустился» не видно, что мыши нет: на Android 7–9 shell пускает инъекцию,
+ * но не в `/dev/uhid`, и `FATAL` не приходит — режим молча деградирует.
+ */
+private val CURSORLESS_MODES = setOf(MouseInjector.MODE_HOVER, MouseInjector.MODE_TOUCH)
 
 // 420 == 0644. Явный mode обязателен: push() по умолчанию вызывает readMode(),
 // который читает "unix:mode" через java.nio.file и на Android вообще может бросить.
@@ -153,6 +195,31 @@ class AdbManager(private val context: Context) {
     var screenHeight: Int = 1080
         private set
 
+    /** Версия Android на ТВ: нужна диагностике мыши (от неё зависит доступ к /dev/uhid). */
+    var androidVersion: String = "?"
+        private set
+
+    /** Модель ТВ: показывается в диагностике, чтобы отчёт можно было переслать как есть. */
+    var modelName: String = ""
+        private set
+
+    /** Чем поднялся указатель в последний раз: режим, права, узлы. */
+    var lastMouseStartup: MouseStartup? = null
+        private set
+
+    /** Результат проверки su кэшируется: пробу делаем один раз за подключение. */
+    private var rootProbe: Boolean? = null
+
+    /**
+     * Пробовали ли уже перезапуск инжектора через root на этом подключении.
+     * Инжектор может подниматься несколько раз (ретраи ViewModel, автоперезапуск
+     * после обрыва), а root-запрос не должен повторяться на каждую попытку.
+     */
+    private var rootInjectorTried: Boolean = false
+
+    /** Текст про /dev/uhid и /dev/uinput: читаем один раз, показываем в диагностике. */
+    private var nodeInfo: Pair<String, String>? = null
+
     val isConnected: Boolean get() = dadb != null
 
     // ---------- Соединение ----------
@@ -204,6 +271,13 @@ class AdbManager(private val context: Context) {
         }
 
         dadb = client
+        this.androidVersion = androidVersion.ifEmpty { "?" }
+        this.modelName = model
+        // Новый ТВ — новые права и новые узлы: старые пробы не переносим.
+        rootProbe = null
+        rootInjectorTried = false
+        nodeInfo = null
+        lastMouseStartup = null
         fetchScreenResolution()
         refreshAdbKeyboardState()
 
@@ -443,25 +517,111 @@ class AdbManager(private val context: Context) {
      */
     suspend fun startMouseInjector(
         onDead: (String) -> Unit = {},
-        onNotice: (String) -> Unit = {}
+        onNotice: (String) -> Unit = {},
+        onModeChange: (String) -> Unit = {}
     ): Result<MouseInjector> = withContext(Dispatchers.IO) {
         runCatching {
             try {
-                startInjectorOnce(onDead, onNotice)
+                connectInjector(onDead, onNotice, onModeChange)
             } catch (t: Throwable) {
                 // Первый же push после обрыва падает с «connection lost»: поднимаем
                 // инжектор уже на свежем сокете, а не оставляем мышь мёртвой
                 if (!isLinkFailure(t)) throw t
                 invalidate(t)
                 if (!reconnect()) throw IllegalStateException(LINK_LOST_MESSAGE, t)
-                startInjectorOnce(onDead, onNotice)
+                connectInjector(onDead, onNotice, onModeChange)
             }
         }
     }
 
+    /**
+     * Поднимает инжектор, при необходимости — через root.
+     *
+     * Сначала запуск «как есть»: на Android 10+ shell уже имеет доступ к /dev/uhid,
+     * и виртуальная мышь работает без root. Дальше два разных отказа:
+     *
+     * - `FATAL uhid-perm` (Android 10+, SELinux не пустил): ответ приходит сразу,
+     *   и при рабочем `su` инжектор перезапускается под root;
+     * - `READY hover`/`READY touch` (Android 7–9): формально «запустился», а курсора
+     *   нет — shell пускает инъекцию, но не пускает в `/dev/uhid`. Такой ответ тоже
+     *   лечится root-перезапуском, иначе главный сценарий (старая приставка) молча
+     *   остаётся без стрелки.
+     *
+     * Остальные отказы (нет узла, старое ядро без UHID_CREATE2) root не лечит, поэтому
+     * их не прячем и не повторяем. Root-попытка ровно одна за подключение.
+     */
+    private suspend fun connectInjector(
+        onDead: (String) -> Unit,
+        onNotice: (String) -> Unit,
+        onModeChange: (String) -> Unit
+    ): MouseInjector {
+        val direct = try {
+            Result.success(startInjectorOnce(onDead, onNotice, onModeChange, useRoot = false))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+        direct.getOrNull()?.let { injector ->
+            if (!shouldEscalateToRoot(injector)) return injector
+            rootInjectorTried = true
+            // Два инжектора одновременно не нужны: второй HID-устройство поверх
+            // первого двигало бы указатель дважды. close() не зовёт onDead, поэтому
+            // ViewModel не примет это за обрыв связи.
+            runCatching { injector.close() }
+            return try {
+                startInjectorOnce(onDead, onNotice, onModeChange, useRoot = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                // su не дал прав или root не помог: возвращаем честный резерв без
+                // стрелки, а не мёртвую мышь. Больше root не пробуем.
+                startInjectorOnce(onDead, onNotice, onModeChange, useRoot = false)
+            }
+        }
+
+        val error = direct.exceptionOrNull() ?: IllegalStateException("Инжектор не запустился")
+        val code = (error as? InjectorStartException)?.code
+        // Root помогает только когда не пускают права: /dev/uhid, /dev/uinput
+        // или сама инъекция событий. «Нет узла» и «старое ядро» root не лечит.
+        if (code == null || code !in ROOT_HINT_CODES) throw error
+        if (!rootAvailable()) {
+            throw InjectorStartException(
+                "no-root",
+                "${error.message}. Root на ТВ не найден: на Android 7–9 без него системный курсор недоступен"
+            )
+        }
+        // su уже пробовали на этом подключении и не помог: не дёргаем запрос снова.
+        if (rootInjectorTried) throw error
+        rootInjectorTried = true
+        return startInjectorOnce(onDead, onNotice, onModeChange, useRoot = true)
+    }
+
+    /**
+     * Стоит ли перезапускать живой инжектор под root.
+     *
+     * Только если курсора заведомо нет (`hover`/`touch`), root ещё не пробовали на этом
+     * подключении и `su` действительно отвечает. Пробу `su` кэшируем, так что повторные
+     * вызовы из ретраев ViewModel бесплатны, а [rootInjectorTried] гарантирует, что
+     * перезапуск будет ровно один — иначе каждый ретрай снова дёргал бы root-запрос.
+     */
+    private suspend fun shouldEscalateToRoot(injector: MouseInjector): Boolean {
+        if (injector.mode !in CURSORLESS_MODES) return false
+        if (rootInjectorTried) return false
+        return rootAvailable()
+    }
+
+    /**
+     * Один запуск инжектора: push dex/скрипта, exec, handshake.
+     *
+     * [useRoot] меняет только способ запуска: скрипт исполняется под `su`, потому что
+     * на части прошивок shell не пускает в `/dev/uhid`.
+     */
     private suspend fun startInjectorOnce(
         onDead: (String) -> Unit,
-        onNotice: (String) -> Unit
+        onNotice: (String) -> Unit,
+        onModeChange: (String) -> Unit,
+        useRoot: Boolean
     ): MouseInjector {
         val client = dadb ?: throw AdbConnectionClosedException(NO_CONNECTION)
 
@@ -473,23 +633,63 @@ class AdbManager(private val context: Context) {
         }
         pushOrThrow(client, dexFile, REMOTE_MOUSE_DEX)
 
-        // Скрипт вместо длинной команды: в `exec:` кавычки пришлось бы
-        // экранировать дважды, а так ADB видит ровно "sh /data/local/tmp/tvmouse.sh".
+        // Оба скрипта — файлы, а не длинная команда: в exec:/su кавычки пришлось бы
+        // экранировать дважды, а так ADB видит один токен без пробелов.
+        val serverCommand = "CLASSPATH=$REMOTE_MOUSE_DEX exec app_process /system/bin " +
+            "com.example.tvmouse.MouseServer $screenWidth $screenHeight"
         val scriptFile = File(context.cacheDir, "tvmouse.sh")
-        scriptFile.writeText(
-            "CLASSPATH=$REMOTE_MOUSE_DEX exec app_process /system/bin " +
-                "com.example.tvmouse.MouseServer $screenWidth $screenHeight\n"
-        )
+        scriptFile.writeText("#!/system/bin/sh\n$serverCommand\n")
         pushOrThrow(client, scriptFile, REMOTE_MOUSE_SCRIPT)
 
-        val stream = client.open("exec:sh $REMOTE_MOUSE_SCRIPT")
-        try {
+        val destination: String
+        if (useRoot) {
+            val rootScript = File(context.cacheDir, "tvmouse-root.sh")
+            rootScript.writeText("#!/system/bin/sh\n$serverCommand\n")
+            pushOrThrow(client, rootScript, REMOTE_MOUSE_ROOT_SCRIPT)
+            // push ставит 0644; для su -c файл должен быть исполняемым.
+            shell("chmod 755 $REMOTE_MOUSE_ROOT_SCRIPT")
+            destination = "exec:su -c $REMOTE_MOUSE_ROOT_SCRIPT"
+        } else {
+            destination = "exec:sh $REMOTE_MOUSE_SCRIPT"
+        }
+
+        val stream = client.open(destination)
+        val handshake = try {
             awaitInjectorReady(stream, MOUSE_START_TIMEOUT_MS)
         } catch (t: Throwable) {
             runCatching { stream.close() }
             throw t
         }
-        return MouseInjector(stream, screenWidth, screenHeight, onDead, onNotice)
+
+        // Экран ТВ инжектор знает точнее: `wm size` мог вернуться с override-размером.
+        if (handshake.width > 0 && handshake.height > 0) {
+            screenWidth = handshake.width
+            screenHeight = handshake.height
+        }
+        val nodes = probeNodes()
+        val startup = MouseStartup(
+            mode = handshake.mode,
+            width = screenWidth,
+            height = screenHeight,
+            serverLines = handshake.info,
+            rooted = useRoot,
+            rootTried = useRoot || rootInjectorTried,
+            androidVersion = androidVersion,
+            model = modelName,
+            uhidNode = nodes.first,
+            uinputNode = nodes.second
+        )
+        lastMouseStartup = startup
+        return MouseInjector(
+            stream = stream,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            initialMode = handshake.mode,
+            startupLines = handshake.info,
+            onDead = onDead,
+            onNotice = onNotice,
+            onModeChange = onModeChange
+        )
     }
 
     /** push без проверки результата оставлял бы на ТВ обрезанный dex и «непонятный» отказ. */
@@ -504,18 +704,19 @@ class AdbManager(private val context: Context) {
     }
 
     /**
-     * Ждёт строку `READY` от инжектора и возвращает её.
+     * Ждёт строку `READY <w> <h> <mode>` от инжектора.
      *
      * Вывод `app_process` редко бывает чистым: линкер и сам runtime печатают
-     * предупреждения до нашей строки. Раньше любая такая строка считалась
-     * отказом инжектора — теперь посторонние строки пропускаем, а последнюю
-     * непустую оставляем для сообщения об ошибке.
+     * предупреждения до нашей строки. Поэтому строки `INFO` собираются в диагностику,
+     * `FATAL` считается окончательным отказом (с кодом причины), а посторонние строки
+     * просто запоминаются для сообщения об ошибке.
      *
      * Зависший exec-поток без таймаута держал бы подключение вечно.
      */
-    private fun awaitInjectorReady(stream: AdbStream, timeoutMs: Long): String {
-        var ready: String? = null
-        var failure: String? = null
+    private fun awaitInjectorReady(stream: AdbStream, timeoutMs: Long): Handshake {
+        val info = mutableListOf<String>()
+        var ready: Handshake? = null
+        var failure: InjectorStartException? = null
         var lastLine: String? = null
         val latch = CountDownLatch(1)
         Thread {
@@ -524,15 +725,17 @@ class AdbManager(private val context: Context) {
                     val line = stream.source.readUtf8Line() ?: break
                     val text = line.trim()
                     if (text.isEmpty()) continue
-                    if (text.startsWith(MOUSE_READY_PREFIX)) {
-                        ready = text
-                        break
-                    }
-                    lastLine = text
-                    // FATAL — окончательный отказ, ждать остаток таймаута незачем
-                    if (text.contains("FATAL", ignoreCase = true)) {
-                        failure = text
-                        break
+                    when {
+                        text.startsWith(MOUSE_READY_PREFIX) -> {
+                            ready = parseReady(text, info.toList())
+                            break
+                        }
+                        text.startsWith("INFO") -> info.add(text.removePrefix("INFO").trim())
+                        text.contains("FATAL", ignoreCase = true) -> {
+                            failure = parseFatal(text)
+                            break
+                        }
+                        else -> lastLine = text
                     }
                 }
             } catch (_: Throwable) {
@@ -548,11 +751,100 @@ class AdbManager(private val context: Context) {
         val finished = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         ready?.let { return it }
         if (!finished) {
-            throw IllegalStateException("Инжектор мыши не ответил за $timeoutMs мс")
+            throw InjectorStartException(
+                "timeout",
+                "Инжектор мыши не ответил за $timeoutMs мс" +
+                    (lastLine?.let { " (последняя строка: $it)" } ?: "")
+            )
         }
-        throw IllegalStateException(
-            "Инжектор мыши на ТВ не запустился: ${failure ?: lastLine ?: "процесс завершился молча"}"
+        failure?.let { throw it }
+        throw InjectorStartException(
+            "no-ready",
+            "Инжектор мыши на ТВ не запустился: ${lastLine ?: "процесс завершился молча"}"
         )
+    }
+
+    /** Разбор `READY <w> <h> <mode>`; старый формат `READY 1920x1080` тоже принимаем. */
+    private fun parseReady(line: String, info: List<String>): Handshake {
+        val tokens = line.removePrefix(MOUSE_READY_PREFIX).trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+        var width = screenWidth
+        var height = screenHeight
+        var mode = "unknown"
+        if (tokens.size >= 3) {
+            width = tokens[0].toIntOrNull() ?: width
+            height = tokens[1].toIntOrNull() ?: height
+            mode = tokens[2]
+        } else if (tokens.size == 2) {
+            width = tokens[0].toIntOrNull() ?: width
+            height = tokens[1].toIntOrNull() ?: height
+        } else if (tokens.size == 1 && tokens[0].contains('x')) {
+            val parts = tokens[0].split('x')
+            width = parts.getOrNull(0)?.toIntOrNull() ?: width
+            height = parts.getOrNull(1)?.toIntOrNull() ?: height
+        }
+        return Handshake(width, height, mode, info)
+    }
+
+    /** Разбор `FATAL <код> <текст>`: код нужен, чтобы решить, поможет ли root. */
+    private fun parseFatal(line: String): InjectorStartException {
+        val text = line.substringAfter("FATAL").trim()
+        val code = text.split(Regex("\\s+")).firstOrNull().orEmpty().ifBlank { "unknown" }
+        val detail = text.removePrefix(code).trim().ifBlank { line.trim() }
+        // Код остаётся в тексте: по нему капитан/поддержка находят причину в README.
+        return InjectorStartException(code, "$detail (код отказа: $code)")
+    }
+
+    /** Что сервер сказал в handshake: размер экрана, режим и строки диагностики. */
+    private class Handshake(
+        val width: Int,
+        val height: Int,
+        val mode: String,
+        val info: List<String>
+    )
+
+    /** Отказ инжектора с кодом: по нему видно, лечится ли он перезапуском через root. */
+    private class InjectorStartException(val code: String, message: String) : IllegalStateException(message)
+
+    /**
+     * Есть ли на ТВ рабочий su.
+     *
+     * Это только проверка: `id` ничего не меняет на устройстве. Ответ ждём ограниченное
+     * время, потому что на части прошивок `su` открывает запрос на экране ТВ и молчит.
+     */
+    private suspend fun rootAvailable(): Boolean {
+        rootProbe?.let { return it }
+        val which = shell("which su 2>/dev/null || command -v su 2>/dev/null").output.trim()
+        if (which.isEmpty()) {
+            rootProbe = false
+            return false
+        }
+        val probe = withTimeoutOrNull(ROOT_PROBE_TIMEOUT_MS) { shell("su -c id") }
+        val ok = probe != null && probe.output.contains("uid=0")
+        rootProbe = ok
+        return ok
+    }
+
+    /** Тексты про /dev/uhid и /dev/uinput: нужны, чтобы диагноз был конкретным. */
+    private suspend fun probeNodes(): Pair<String, String> {
+        nodeInfo?.let { return it }
+        val uhid = describeNode("/dev/uhid")
+        val uinput = describeNode("/dev/uinput")
+        val info = uhid to uinput
+        nodeInfo = info
+        return info
+    }
+
+    private suspend fun describeNode(path: String): String {
+        val result = shell("ls -l $path")
+        val text = result.output.trim()
+        return when {
+            text.isEmpty() -> "узла нет"
+            text.contains("No such file", ignoreCase = true) -> "узла нет"
+            text.contains("Permission denied", ignoreCase = true) -> "нет доступа"
+            else -> text.lineSequence().firstOrNull { it.contains(path) }?.trim() ?: text
+        }
     }
 
     private fun escapeInputText(text: String): String {
@@ -630,7 +922,7 @@ class AdbManager(private val context: Context) {
         runCatching {
             val pkg = packageName.trim()
             if (pkg.isEmpty()) throw IllegalArgumentException("Пустой package name")
-                if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
+            if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
 
             val component = resolveActivity(pkg, "android.intent.category.LAUNCHER")
             if (component != null) {
@@ -659,7 +951,7 @@ class AdbManager(private val context: Context) {
             runCatching {
                 val pkg = packageName.trim()
                 if (pkg.isEmpty()) throw IllegalArgumentException("Пустой package name")
-                    if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
+                if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
 
                 val result = shell(if (enabled) "pm enable $pkg" else "pm disable-user --user 0 $pkg")
                 // На части прошивок pm пишет вердикт в stderr, поэтому смотрим весь вывод.

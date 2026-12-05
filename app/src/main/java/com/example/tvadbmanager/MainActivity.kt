@@ -5,12 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,7 +76,6 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -92,31 +86,23 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.withTimeoutOrNull
 
 // Коды клавиш Android (KeyEvent.KEYCODE_*), вынесены как числа, чтобы не тянуть android.view.
 private const val KEY_DPAD_UP = 19
@@ -133,12 +119,6 @@ private const val KEY_POWER = 26
 private const val KEY_MEDIA_PREVIOUS = 88
 private const val KEY_MEDIA_PLAY_PAUSE = 85
 private const val KEY_MEDIA_NEXT = 87
-
-/** Удержание на тачпаде, после которого нажатие превращается в перетаскивание. */
-private const val LONG_PRESS_MS = 500L
-
-/** «Без таймаута» для withTimeoutOrNull: ждём следующее событие сколько нужно. */
-private const val NO_TIMEOUT_MS = 600_000L
 
 private val SHELL_PRESETS = listOf(
     "wm size",
@@ -397,297 +377,16 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
 /**
  * Вкладка «Мышь».
  *
- * Это тачпад, и только он: экран ТВ здесь не показывается, потому что указатель
- * живёт на телевизоре. Стрелку рисует сам ТВ — приложение лишь возит её своими
- * hover-событиями, поэтому телефон не тратит батарею на декодирование видео.
+ * Сам экран переехал в MousePadScreen.kt: это тачпад с кнопками мыши, статусом
+ * курсора, диагностикой и справкой. Здесь остаётся только вход — каркас экрана
+ * и остальные вкладки о переезде ничего не знают.
+ *
+ * Экран ТВ намеренно не показывается: указатель живёт на телевизоре и его рисует
+ * сам ТВ, а приложению не нужен ни поток экрана, ни собственная стрелка.
  */
 @Composable
 private fun MouseTab(vm: TvAdbViewModel) {
-    val haptic = LocalHapticFeedback.current
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            MouseStatePill(vm)
-        }
-        MouseErrorNotice(vm)
-
-        Touchpad(vm, Modifier.weight(1f))
-        TouchpadFooter(vm, haptic)
-    }
-}
-
-/**
- * Компактная плашка: в каком состоянии инжектор мыши на ТВ.
- *
- * Это единственная обратная связь от ТВ, которая есть у приложения: пока
- * инжектор не поднялся, указатель на телевизоре не появится, и тачпад молчит.
- */
-@Composable
-private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
-    val accent = when (vm.mouseState) {
-        MouseState.LIVE -> MaterialTheme.colorScheme.primary
-        MouseState.STARTING -> MaterialTheme.colorScheme.secondary
-        MouseState.LOST -> MaterialTheme.colorScheme.error
-        MouseState.ERROR -> MaterialTheme.colorScheme.tertiary
-        MouseState.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.86f))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Box(
-            Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(accent)
-        )
-        Text(
-            text = vm.mouseState.title,
-            style = MaterialTheme.typography.labelSmall,
-            color = accent
-        )
-        if (vm.mouseState == MouseState.STARTING) {
-            CircularProgressIndicator(modifier = Modifier.size(10.dp), strokeWidth = 1.5.dp)
-        }
-    }
-}
-
-/** Причина, по которой указатель не появился: без неё непонятно, что чинить. */
-@Composable
-private fun MouseErrorNotice(vm: TvAdbViewModel) {
-    if (vm.mouseState != MouseState.ERROR && vm.mouseState != MouseState.LOST) return
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        vm.mouseStatus?.let { reason ->
-            Text(
-                text = reason,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
-        }
-        // Связь могла умереть совсем (ТВ ушёл в спящий режим) — тогда
-        // переподключение руками быстрее, чем ждать сторожа
-        TextButton(onClick = vm::reconnectNow) { Text("Переподключить") }
-    }
-}
-
-/**
- * Площадка тачпада.
- *
- * Жесты:
- *  - палец по площадке — двигает указатель;
- *  - тап — клик;
- *  - задержал палец и повёл — перетаскивание (кнопка мыши зажата);
- *  - два пальца — прокрутка.
- */
-@Composable
-private fun Touchpad(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
-    val haptic = LocalHapticFeedback.current
-    var active by remember { mutableStateOf(false) }
-    val enabled = vm.connected
-    val borderColor = when {
-        !enabled -> MaterialTheme.colorScheme.outlineVariant
-        active -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.outlineVariant
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .border(width = if (active) 2.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(20.dp))
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                val slopPx = 6.dp.toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-
-                    var movedPx = 0f
-                    var dragging = false
-                    var scrolling = false
-                    var last = down.position
-
-                    while (true) {
-                        // Пока палец лежит без движения — ждём: удержание включает
-                        // перетаскивание, поэтому замирание отличается от тапа по времени
-                        val waitLongPress = !dragging && !scrolling && movedPx <= slopPx
-                        val event = withTimeoutOrNull(if (waitLongPress) LONG_PRESS_MS else NO_TIMEOUT_MS) {
-                            awaitPointerEvent()
-                        }
-                        if (event == null) {
-                            if (!dragging) {
-                                dragging = true
-                                active = true
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                vm.touchpadPress()
-                            }
-                            continue
-                        }
-
-                        val alive = event.changes.filter { it.pressed }
-                        if (alive.isEmpty()) break
-
-                        // Средняя точка пальцев: по ней одинаково работают и один, и два пальца
-                        val current = alive.fold(Offset.Zero) { acc, change -> acc + change.position } /
-                            alive.size.toFloat()
-                        val delta = current - last
-                        last = current
-                        movedPx += delta.getDistance()
-                        alive.forEach { it.consume() }
-
-                        if (alive.size >= 2) {
-                            if (!scrolling) {
-                                scrolling = true
-                                active = false
-                                if (dragging) {
-                                    // Ушли в прокрутку вторым пальцем — кнопку отпускаем
-                                    dragging = false
-                                    vm.touchpadRelease()
-                                }
-                            }
-                            vm.touchpadScroll(delta.y / size.height)
-                        } else if (!scrolling) {
-                            if (movedPx > slopPx) active = true
-                            vm.touchpadMove(delta.x / size.width, delta.y / size.height)
-                        }
-                    }
-
-                    active = false
-                    when {
-                        scrolling -> Unit
-                        dragging -> vm.touchpadRelease()
-                        movedPx <= slopPx -> {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            vm.touchpadClick()
-                        }
-                        else -> vm.touchpadSettle()
-                    }
-                }
-            }
-    ) {
-        Column(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Default.Mouse,
-                contentDescription = null,
-                tint = if (active) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-                },
-                modifier = Modifier.size(36.dp)
-            )
-            Text(
-                text = if (enabled) "Ведите палец — стрелка поедет по экрану телевизора" else "Подключитесь к ТВ",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "тап — клик · задержать и вести — перетаскивание · два пальца — прокрутка",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-@Composable
-private fun TouchpadFooter(vm: TvAdbViewModel, haptic: HapticFeedback) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Скорость",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Slider(
-                value = vm.sensitivity,
-                onValueChange = vm::updateSensitivity,
-                valueRange = 0.5f..3.5f,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = String.format("%.1f×", vm.sensitivity),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Button(
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    vm.sendKey(KEY_BACK)
-                },
-                enabled = vm.connected,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Назад")
-            }
-            OutlinedButton(
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    vm.sendKey(KEY_HOME)
-                },
-                enabled = vm.connected,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Домой")
-            }
-            OutlinedButton(
-                onClick = { vm.scrollContent(false) },
-                enabled = vm.connected,
-                modifier = Modifier.size(52.dp),
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Прокрутить вверх")
-            }
-            OutlinedButton(
-                onClick = { vm.scrollContent(true) },
-                enabled = vm.connected,
-                modifier = Modifier.size(52.dp),
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Прокрутить вниз")
-            }
-        }
-    }
+    MousePadScreen(vm)
 }
 
 /**

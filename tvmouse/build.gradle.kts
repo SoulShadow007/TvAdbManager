@@ -114,7 +114,10 @@ val dexTvmouse = tasks.register<Exec>("dexTvmouse") {
         "-cp", d8JarFile.absolutePath,
         "com.android.tools.r8.D8",
         "--lib", androidJarFile.absolutePath,
-        "--min-api", "26",
+        // min-api 24, а не 26: инжектор запускается на самом ТВ, а Android 7
+        // понимает только dex 035/037. С 26 d8 выдавал dex 038, и на ТВ с
+        // Android 7 инжектор не загружался вообще.
+        "--min-api", "24",
         "--output", rawDir.absolutePath,
         jarFile.get().asFile.absolutePath
     )

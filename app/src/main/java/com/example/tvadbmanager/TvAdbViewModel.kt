@@ -14,6 +14,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** Насколько готов инжектор мыши на ТВ. */
 enum class MouseState(val title: String) {
@@ -65,6 +67,28 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
          * каждые пару миллиметров хода пальца, как на ноутбуке.
          */
         const val SCROLL_STEP_PER_SCREEN = 3f
+
+        /**
+         * Сколько counts получает указатель за полный проход пальца по площадке
+         * при чувствительности 1.0.
+         *
+         * Привязано не к разрешению ТВ, а к «эталонному» экрану 1080p: настоящая
+         * USB-мышь тоже считает counts, поэтому на 4K указатель едет так же быстро
+         * в пикселях и медленнее относительно кадра — как у физической мыши.
+         */
+        const val POINTER_COUNTS_PER_PAD = 1700f
+
+        /** Во сколько раз ускоряется указатель на самом быстром движении пальца. */
+        const val POINTER_ACCEL_MAX = 1.9f
+
+        /** Скорость пальца (counts/мс), после которой ускорение выходит на максимум. */
+        const val POINTER_ACCEL_REF_SPEED = 5.5f
+
+        /** Сглаживание скорости: гасит дрожание, но не отстаёт от резких движений. */
+        const val POINTER_SPEED_SMOOTHING = 0.35f
+
+        /** Мёртвая зона за событие: дрожание пальца не должно дёргать указатель. */
+        const val POINTER_DEAD_ZONE = 0.0012f
 
         /** Сколько раз пробуем поднять инжектор, прежде чем показать ошибку. */
         const val MOUSE_START_ATTEMPTS = 3
@@ -235,6 +259,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         stopWatchdog()
         mouseState = MouseState.OFF
         mouseStatus = null
+        mouseMode = ""
+        mouseDiagnostics = ""
         adb.disconnect()
         connected = false
         connecting = false
@@ -827,6 +853,8 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             stopWatchdog()
             mouseState = MouseState.OFF
             mouseStatus = null
+            mouseMode = ""
+            mouseDiagnostics = ""
             adb.disconnect()
             connected = false
             deviceName = null
@@ -845,7 +873,21 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     var mouseStatus by mutableStateOf<String?>(null)
         private set
 
-    /** Чувствительность тачпада: 1.6 — палец через всю площадку ≈ полтора экрана ТВ. */
+    /**
+     * Режим указателя, о котором сказал инжектор: `uhid`/`uinput` — системный курсор,
+     * `hover`/`touch` — управление без стрелки. Пустая строка — режим ещё не известен.
+     */
+    var mouseMode by mutableStateOf("")
+        private set
+
+    /**
+     * Многострочный отчёт для карточки «Диагностика»: версия Android ТВ, uid/root,
+     * доступ к `/dev/uinput` и `/dev/uhid`, выбранный режим и приняты ли события.
+     */
+    var mouseDiagnostics by mutableStateOf("")
+        private set
+
+    /** Чувствительность тачпада: 1.6 — полный проход пальцем ≈ полтора экрана 1080p. */
     var sensitivity by mutableStateOf(prefs.getFloat(KEY_SENSITIVITY, 1.6f))
         private set
 
@@ -863,12 +905,26 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     /** Когда последний раз пробовали поднять инжектор: защита от шторма попыток. */
     private var lastMouseAttemptAt = 0L
 
+    /** Дробный остаток движения: микро-движения не теряются между событиями тачпада. */
+    private var pointerRemainderX = 0f
+    private var pointerRemainderY = 0f
+
+    /** Когда последний раз считали скорость пальца — для нелинейного ускорения. */
+    private var lastPointerMoveAt = 0L
+
+    /** Сглаженная скорость пальца в counts/мс. */
+    private var smoothedPointerSpeed = 0f
+
+    /** Дробные «щелчки» колеса: на ТВ уходят только целые. */
+    private var wheelAccum = 0f
+
     /**
      * Поднимает инжектор мыши на ТВ.
      *
-     * Курсор показывает сам телевизор: инжектор шлёт hover-события настоящей
-     * мыши, и система рисует на экране ТВ свой указатель. Приложению для этого
-     * не нужен ни поток экрана, ни собственная стрелка — только этот процесс.
+     * Инжектор поднимает на телевизоре настоящее HID-устройство (`uhid`), поэтому
+     * системный курсор рисует сам Android TV — как от физической USB-мыши. Режим и
+     * причина отказа приходят в handshake и показываются в интерфейсе: если прошивка
+     * не пускает виртуальную мышь, приложение честно говорит, что стрелки не будет.
      *
      * Попыток несколько: после обрыва связи ТВ ещё держит старый exec-поток, и
      * первый запуск может не ответить. Один отказ не должен убивать мышь до
@@ -882,15 +938,20 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         mouseJob = viewModelScope.launch {
             mouseState = MouseState.STARTING
             mouseStatus = null
+            mouseMode = ""
+            updateMouseDiagnostics()
             var lastError = "Инжектор не запустился"
             for (attempt in 1..MOUSE_START_ATTEMPTS) {
                 if (!connected) return@launch
-                val result = adb.startMouseInjector(::onInjectorDead, ::onInjectorNotice)
+                val result = adb.startMouseInjector(
+                    onDead = ::onInjectorDead,
+                    onNotice = ::onInjectorNotice,
+                    onModeChange = ::onInjectorMode
+                )
                 val injector = result.getOrNull()
                 if (injector != null && injector.isAlive) {
                     mouseInjector = injector
-                    mouseState = MouseState.LIVE
-                    mouseStatus = "ТВ ${injector.screenWidth}×${injector.screenHeight}"
+                    applyInjectorReady(injector)
                     return@launch
                 }
                 injector?.close()
@@ -904,7 +965,121 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             }
             mouseState = MouseState.ERROR
             mouseStatus = lastError
+            mouseMode = MouseInjector.MODE_BLOCKED
+            updateMouseDiagnostics()
         }
+    }
+
+    /**
+     * Инжектор поднялся: режим решает, что показать пользователю.
+     *
+     * `LIVE` — только для настоящей виртуальной мыши: в режимах `hover`/`touch`
+     * системного курсора на экране нет, и зелёная плашка «Курсор на ТВ» была бы обманом.
+     */
+    private fun applyInjectorReady(injector: MouseInjector) {
+        mouseMode = injector.mode
+        applyModeState(injector.mode)
+        updateMouseDiagnostics()
+        // Сразу проверяем, что инжектор не просто жив, а принимает события.
+        injector.ping()
+    }
+
+    private fun applyModeState(mode: String) {
+        when (mode) {
+            MouseInjector.MODE_UHID, MouseInjector.MODE_UINPUT -> {
+                mouseState = MouseState.LIVE
+                mouseStatus = "системная мышь · ${adb.screenWidth}×${adb.screenHeight}"
+            }
+            MouseInjector.MODE_HOVER -> {
+                mouseState = MouseState.ERROR
+                mouseStatus = buildString {
+                    append(
+                        if (adb.lastMouseStartup?.rootTried == true) {
+                            "Ни shell, ни su не пустили виртуальную мышь: "
+                        } else {
+                            "Прошивка не принимает виртуальную мышь: "
+                        }
+                    )
+                    append("наведение и клики работают, но стрелки на экране нет")
+                }
+            }
+            MouseInjector.MODE_TOUCH -> {
+                mouseState = MouseState.ERROR
+                mouseStatus = buildString {
+                    append(
+                        if (adb.lastMouseStartup?.rootTried == true) {
+                            "Ни shell, ни su не пустили виртуальную мышь: "
+                        } else {
+                            "Прошивка не принимает виртуальную мышь: "
+                        }
+                    )
+                    append("работают только касания, стрелки на экране нет")
+                }
+            }
+            else -> {
+                mouseState = MouseState.ERROR
+                mouseStatus = "Режим указателя не определён"
+            }
+        }
+    }
+
+    /** Режим сменился на ходу (uhid → hover): об этом нельзя молчать. */
+    private fun onInjectorMode(mode: String) {
+        viewModelScope.launch {
+            mouseMode = mode
+            applyModeState(mode)
+            updateMouseDiagnostics()
+        }
+    }
+
+    /** Отчёт для карточки «Диагностика»: собирается из handshake и живого состояния канала. */
+    private fun updateMouseDiagnostics() {
+        if (!connected) {
+            mouseDiagnostics = "Нет подключения к ТВ."
+            return
+        }
+        val injector = mouseInjector
+        val startup = adb.lastMouseStartup
+        val lines = mutableListOf<String>()
+        if (injector == null) {
+            lines += if (mouseState == MouseState.STARTING) {
+                "Режим: поднимаю инжектор…"
+            } else {
+                "Режим: инжектор не поднялся"
+            }
+            lines += "ТВ: ${deviceName ?: "неизвестно"} · Android ${adb.androidVersion}"
+            mouseStatus?.takeIf { it.isNotBlank() }?.let { lines += it }
+        } else {
+            lines += "Режим: ${modeText(injector.mode)}"
+            lines += "ТВ: ${startup?.model?.takeIf { it.isNotBlank() } ?: (deviceName ?: "неизвестно")}" +
+                " · Android ${startup?.androidVersion ?: adb.androidVersion}" +
+                " · ${injector.screenWidth}×${injector.screenHeight}"
+            lines += when {
+                startup?.rooted == true ->
+                    "Запуск: через su (root), потому что shell не пускали в /dev/uhid"
+                startup?.rootTried == true ->
+                    "Запуск: из shell; root пробовали, но su прав не дал"
+                else -> "Запуск: напрямую из shell, root не использовался"
+            }
+            lines += "События: ${injector.eventsText()}"
+            startup?.uhidNode?.let { lines += "/dev/uhid: $it" }
+            startup?.uinputNode?.let { lines += "/dev/uinput: $it" }
+            if (!injector.systemCursor) {
+                lines += "Внимание: системного курсора нет — только наведение/касания"
+            }
+            lines += "— отчёт инжектора —"
+            lines += injector.diagnosticsLines()
+        }
+        mouseDiagnostics = lines.joinToString("\n")
+    }
+
+    private fun modeText(mode: String): String = when (mode) {
+        MouseInjector.MODE_UHID -> "uhid — виртуальная USB-мышь, системный курсор"
+        MouseInjector.MODE_UINPUT -> "uinput — виртуальная мышь, системный курсор"
+        MouseInjector.MODE_HOVER -> "hover — наведение без стрелки"
+        MouseInjector.MODE_TOUCH -> "touch — касания без стрелки"
+        MouseInjector.MODE_BLOCKED -> "blocked — инжектор не поднялся"
+        else -> mode.ifBlank { "не определён" }
     }
 
     /**
@@ -926,6 +1101,16 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     private fun releaseInjector() {
         mouseInjector?.close()
         mouseInjector = null
+        resetPointerPhysics()
+    }
+
+    /** Новый инжектор — новая физика: накопленные остатки от старого канала не тащим. */
+    private fun resetPointerPhysics() {
+        pointerRemainderX = 0f
+        pointerRemainderY = 0f
+        lastPointerMoveAt = 0L
+        smoothedPointerSpeed = 0f
+        wheelAccum = 0f
     }
 
     /** Инжектор на ТВ умер во время работы: молча оставлять тачпад нельзя. */
@@ -936,6 +1121,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             if (adb.isReconnecting) return@launch
             mouseState = MouseState.LOST
             mouseStatus = reason
+            updateMouseDiagnostics()
             delay(MOUSE_RESTART_DELAY_MS)
             restartMouse()
         }
@@ -943,7 +1129,10 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Инжектор пожаловался изнутри ТВ — показываем причину, а не «не работает». */
     private fun onInjectorNotice(text: String) {
-        mouseStatus = text
+        viewModelScope.launch {
+            mouseStatus = text
+            updateMouseDiagnostics()
+        }
     }
 
     /**
@@ -960,13 +1149,17 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                 delay(WATCHDOG_INTERVAL_MS)
                 if (!connected) return@launch
                 val injector = mouseInjector
-                if (injector != null && injector.isAlive && mouseState == MouseState.LIVE) {
+                if (injector != null && injector.isAlive) {
+                    // Ping заодно обновляет счётчики принятых событий: по ним видно,
+                    // действительно ли ТВ принимает мышь (режимы hover/touch тоже живые,
+                    // но курсора там нет — об этом говорит mouseMode).
                     injector.ping()
+                    updateMouseDiagnostics()
                 } else {
                     adb.heartbeat()
                     // Мышь сама не поднимется, если первый запуск не удался:
                     // пробуем снова, пока пользователь не трогает тачпад
-                    if (mouseState != MouseState.LIVE && mouseState != MouseState.STARTING) {
+                    if (mouseJob?.isActive != true) {
                         requestMouse()
                     }
                 }
@@ -1016,52 +1209,146 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         return injector
     }
 
-    /** Движение пальца по площадке: dx/dy — доля её ширины и высоты. */
+    /**
+     * Движение пальца по площадке: dx/dy — доля её ширины и высоты.
+     *
+     * Физика как у ноутбука: скорость превращается в усиление (медленно — точно,
+     * быстро — далеко), дрожание отсекается мёртвой зоной, дробные counts копятся.
+     * Гейн не зависит от разрешения ТВ: настоящая мышь тоже считает counts, поэтому
+     * на 4K указатель не «улетает» вдвое быстрее.
+     */
     fun touchpadMove(dxFrac: Float, dyFrac: Float) {
         val injector = liveInjector() ?: return
-        // В пиксели экрана ТВ: тачпад и телевизор живут в разных масштабах
-        injector.move(
-            dxFrac * injector.screenWidth * sensitivity,
-            dyFrac * injector.screenHeight * sensitivity
-        )
+        if (hypot(dxFrac, dyFrac) < POINTER_DEAD_ZONE) return
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = if (lastPointerMoveAt == 0L) {
+            16f
+        } else {
+            (now - lastPointerMoveAt).coerceIn(4L, 80L).toFloat()
+        }
+        lastPointerMoveAt = now
+
+        var dx = dxFrac * POINTER_COUNTS_PER_PAD * sensitivity
+        var dy = dyFrac * POINTER_COUNTS_PER_PAD * sensitivity
+
+        // Нелинейное ускорение по сглаженной скорости пальца.
+        val speed = hypot(dx, dy) / elapsed
+        smoothedPointerSpeed += (speed - smoothedPointerSpeed) * POINTER_SPEED_SMOOTHING
+        val boost = 1f + (POINTER_ACCEL_MAX - 1f) *
+            (smoothedPointerSpeed / POINTER_ACCEL_REF_SPEED).coerceIn(0f, 1f)
+        dx *= boost
+        dy *= boost
+
+        // Дробную часть копим: иначе медленное точное движение терялось бы целиком.
+        pointerRemainderX += dx
+        pointerRemainderY += dy
+        val stepX = pointerRemainderX.toInt()
+        val stepY = pointerRemainderY.toInt()
+        pointerRemainderX -= stepX
+        pointerRemainderY -= stepY
+        if (stepX != 0 || stepY != 0) {
+            injector.move(stepX.toFloat(), stepY.toFloat())
+        }
     }
 
     /** Досылает остаток накопленного движения — вызывается, когда палец оторвался. */
     fun touchpadSettle() {
-        liveInjector()?.flush()
+        val injector = liveInjector() ?: return
+        flushPointerRemainder(injector)
+        injector.flush()
+        lastPointerMoveAt = 0L
+        smoothedPointerSpeed = 0f
+    }
+
+    /** Остаток меньше пикселя не выбрасываем: округляем и досылаем. */
+    private fun flushPointerRemainder(injector: MouseInjector) {
+        val dx = pointerRemainderX.roundToInt()
+        val dy = pointerRemainderY.roundToInt()
+        pointerRemainderX = 0f
+        pointerRemainderY = 0f
+        if (dx != 0 || dy != 0) {
+            injector.move(dx.toFloat(), dy.toFloat())
+            injector.flush()
+        }
     }
 
     /** Клик в текущей точке указателя: палец тапнул по площадке. */
     fun touchpadClick() {
         if (!requireConnection()) return
-        liveInjector()?.click()
+        val injector = liveInjector()
+        if (injector == null) {
+            reportMessage(noInjectorReason())
+            return
+        }
+        flushPointerRemainder(injector)
+        injector.click()
+    }
+
+    /** Правый клик: меню/контекст в приложениях ТВ (так же работает два пальца по площадке). */
+    fun touchpadRightClick() {
+        if (!requireConnection()) return
+        val injector = liveInjector()
+        if (injector == null) {
+            reportMessage(noInjectorReason())
+            return
+        }
+        flushPointerRemainder(injector)
+        injector.rightClick()
     }
 
     /** Палец задержался на площадке — берём кнопку мыши, чтобы тащить объект. */
     fun touchpadPress() {
-        liveInjector()?.press()
+        val injector = liveInjector()
+        if (injector == null) {
+            reportMessage(noInjectorReason())
+            return
+        }
+        flushPointerRemainder(injector)
+        injector.press()
     }
 
     fun touchpadRelease() {
         liveInjector()?.release()
     }
 
+    /** Молчать нельзя: без инжектора команда просто не уходит, а пользователь ждёт клик. */
+    private fun noInjectorReason(): String {
+        val reason = mouseStatus?.takeIf { it.isNotBlank() }
+        return if (reason != null) {
+            "Инжектор мыши не поднялся: $reason"
+        } else {
+            "Инжектор мыши не поднялся: команда не отправлена"
+        }
+    }
+
     /**
      * Сдвиг двумя пальцами — настоящее колесо мыши.
      *
      * Список на ТВ едет на столько, на сколько крутнули, и прямо во время жеста.
-     * Раньше накопленный сдвиг превращался в один свайп по отрыву пальца —
-     * отсюда и ощущение «прыжков».
+     * Дробные «щелчки» копятся здесь, на ТВ уходят только целые: иначе мелкие
+     * движения пальца давали бы 0 и колесо «не работало».
      */
     fun touchpadScroll(dyFrac: Float) {
         val injector = liveInjector() ?: return
-        // Палец вверх (dy < 0) — содержимое вниз, как на ноутбуке
-        injector.scroll(dyFrac * SCROLL_STEP_PER_SCREEN * sensitivity)
+        // Палец вверх (dy < 0) — содержимое вниз: положительное значение = вниз.
+        wheelAccum += -dyFrac * SCROLL_STEP_PER_SCREEN * (0.6f + 0.4f * sensitivity)
+        val whole = wheelAccum.toInt()
+        wheelAccum -= whole
+        if (whole != 0) {
+            injector.scroll(whole.toFloat())
+        }
     }
 
     /** Прокрутка кнопками — когда двух пальцев не хочется. */
     fun scrollContent(down: Boolean) {
         if (!requireConnection()) return
+        val injector = mouseInjector
+        if (injector != null && injector.isAlive) {
+            // Настоящее колесо: содержимое едет на щелчок, а не на пол-экрана свайпом.
+            injector.scroll(if (down) SCROLL_STEP_PER_SCREEN else -SCROLL_STEP_PER_SCREEN)
+            return
+        }
         viewModelScope.launch {
             val result = if (down) {
                 // «Вниз» по содержимому = палец идёт вверх, как на тачскрине
