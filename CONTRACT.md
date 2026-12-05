@@ -38,7 +38,7 @@
 
 | Что | Значение |
 |---|---|
-| Версия приложения | **1.5.3** / versionCode `10503` (дефолт локальной сборки; CI берёт из тега `vX.Y.Z`) |
+| Версия приложения | **1.5.4** / versionCode `10504` (дефолт локальной сборки; CI берёт из тега `vX.Y.Z`) |
 | package / namespace / applicationId | `com.example.tvadbmanager` |
 | Gradle | 8.7 |
 | AGP | 8.5.2 |
@@ -108,9 +108,12 @@ TvAdbManager/
 ├─ gradle.properties               (infra)
 ├─ gradle/wrapper/gradle-wrapper.properties (infra)
 ├─ .github/workflows/build.yml     (infra)
+├─ docs/                           (разборы: mouse-rca.md, pointer-physics.md)
 ├─ tvmouse/                        (инжектор мыши для ТВ, не приложение)
 │  ├─ build.gradle.kts             (infra: компиляция в tvmouse.dex через d8)
-│  └─ src/main/java/com/example/tvmouse/MouseServer.java
+│  ├─ src/main/java/com/example/tvmouse/MouseServer.java
+│  ├─ src/main/java/com/example/tvmouse/PointerPhysics.java  (физика указателя, без android.*)
+│  └─ tools/PointerPhysicsCheck.java                        (синтетические трассы на JVM)
 └─ app/
    ├─ build.gradle.kts             (infra)
    ├─ proguard-rules.pro           (infra)
@@ -124,6 +127,8 @@ TvAdbManager/
          ├─ MouseInjector.kt       (core: канал команд к инжектору на ТВ)
          ├─ UpdateManager.kt       (core: проверка обновлений)
          ├─ MainActivity.kt        (ui)
+         ├─ MousePadScreen.kt      (ui: вкладка «Мышь» — тачпад, кнопки, диагностика)
+         ├─ UiKit.kt               (ui: палитра, карточки, анимации — дизайн-система)
          └─ TvAdbViewModel.kt      (ui)
 ```
 
@@ -295,6 +300,9 @@ class AdbManager(private val context: Context) {
 
    ```
    INFO <строка диагностики по-русски>       0..N строк
+   INFO pointer_speed=<N> scale=<S> low=<L> high=<H> accel=<G> source=dumpsys|settings|default
+   INFO display=<W>x<H> logical=<W>x<H>
+   INFO physics=linear-v1 cap=120 tick=8ms
    READY <w> <h> <uhid|uinput|hover|touch>
    FATAL <код> <текст>                       вместо READY
    ```
@@ -302,7 +310,9 @@ class AdbManager(private val context: Context) {
    `INFO` собирается в `mouseDiagnostics`; `FATAL` несёт код: `uhid-perm`, `no-uhid`,
    `uhid-create`, `uinput-ioctl`, `inject-denied`, `no-injector`. Старый формат
    `READY <w>x<h>` тоже принимается. `push` проверяется по `SyncResult` — обрезанный
-   dex иначе давал бы «непонятный» отказ.
+   dex иначе давал бы «непонятный» отказ. `READY` печатает **логический** размер
+   дисплея (viewport курсора из `dumpsys input`): при override-разрешении `wm size`
+   может дать 3840, а курсор живёт в 1920, и «1.0 = экран» иначе проходил бы два экрана.
 4. Root-путь. Приложение **проверяет** `su` (`which su`, затем `su -c id` с таймаутом
    4 с — сама проверка ничего не меняет на ТВ) и повторяет запуск скрипта
    `tvmouse-root.sh` через `su -c <файл>` (файл с шебангом = один токен, кавычки
@@ -341,7 +351,7 @@ class AdbManager(private val context: Context) {
 
    | команда | смысл |
    |---|---|
-   | `M dx dy` | сдвинуть указатель (counts; дробный остаток копится на ТВ) |
+   | `M dx dy` | заказ: на сколько ПИКСЕЛЕЙ экрана должен пройти курсор (float) |
    | `D` / `U` | нажать / отпустить левую кнопку |
    | `C` | клик левой (D + U) |
    | `R` | правый клик |
@@ -353,9 +363,11 @@ class AdbManager(private val context: Context) {
 7. `MouseInjector`: кнопки/колесо — отдельная очередь (`ArrayDeque`, при переполнении
    выбрасывается только `S`), движение — с накоплением и склейкой по 8 мс; писатель
    просыпается по сигналу, поэтому остаток уходит через ≤8 мс после остановки пальца,
-   не дожидаясь отрыва. Канал хранит `mode`, `startupLines`, счётчики из `PONG`
-   (`eventsConfirmed`, `eventsText()`, `diagnosticsLines()`) и сообщает наружу
-   `onDead`/`onNotice`/`onModeChange`.
+   не дожидаясь отрыва. `flush()` (его зовут `click`/`rightClick`/`press` и
+   `touchpadSettle`) отправляет накопленное движение **раньше** кнопки: иначе `C`/`R`
+   обгоняли последний `M`, и клик приходился на прежнюю позицию курсора. Канал хранит
+   `mode`, `startupLines`, счётчики из `PONG` (`eventsConfirmed`, `eventsText()`,
+   `diagnosticsLines()`) и сообщает наружу `onDead`/`onNotice`/`onModeChange`.
 8. Сторож (`startWatchdog`, раз в 4 с) пингует канал, обновляет диагностику и
    перезапускает инжектор, если тот умер. `MouseState.LIVE` — только для `uhid`/`uinput`:
    «процесс жив» ещё не значит «курсор на экране».
@@ -375,7 +387,7 @@ var mouseMode: String             // "uhid" | "uinput" | "hover" | "touch" | "bl
 var mouseDiagnostics: String      // многострочный русский отчёт
 var sensitivity: Float
 fun updateSensitivity(value: Float)
-fun touchpadMove(dxFrac: Float, dyFrac: Float)  // ускорение, мёртвая зона, остаток counts
+fun touchpadMove(dxFrac: Float, dyFrac: Float)  // пиксели экрана = доля площадки × экран × sens
 fun touchpadSettle()
 fun touchpadClick()
 fun touchpadRightClick()
@@ -386,10 +398,32 @@ fun scrollContent(down: Boolean)
 fun reconnectNow()
 ```
 
-Физика (не менять без причины): counts за полный проход площадки ≈ `POINTER_COUNTS_PER_PAD`
-(1700), ускорение до 1.9× по сглаженной скорости пальца, мёртвая зона 0.0012,
-дробный остаток копится в ViewModel и досылается на `touchpadSettle`, колесо —
-дробные «щелчки» с отправкой целых. Гейн не зависит от `screenWidth/Height`.
+Физика (не менять без причины). Публичный API остался прежним, изменилась только
+математика внутри:
+
+- `touchpadMove` считает **заказ в пикселях экрана**: `dxPx = dxFrac * screenWidth *
+  sensitivity`, `dyPx = dyFrac * screenHeight * sensitivity`, и отдаёт его float-ом.
+  Ни мёртвой зоны, ни собственного ускорения во ViewModel нет — ранний `boost` до 1.9×
+  складывался с системными 3× и бросал курсор через экран, а мёртвая зона 0.0012
+  выбрасывала медленный дрейф целиком.
+- `sensitivity`: `1.0` — полный проход площадки ровно по ширине (и отдельно по высоте)
+  экрана, `0.5` — половина, `3.5` — три с половиной; диапазон `0.5..3.5` не менялся.
+- Обратную задачу к системному `VelocityControl` решает инжектор:
+  `u = inverse(A, scale, low, high, accel)` (квадратное уравнение из
+  `VelocityControl.cpp`), `counts = u/scale * dt`. Параметры берутся из `dumpsys input`
+  (`PointerVelocityControlParameters`), fallback — `settings get system pointer_speed`
+  (`scale = 2^(N/4)`) и дефолты AOSP `500/3000/3`. Компенсация включается **только**
+  для `uhid`/`uinput`: это REL-устройства, которые ядро отдаёт `CursorInputMapper`.
+  `hover`/`touch` инжектят `MotionEvent` прямо в приложение, `VelocityControl` там не
+  участвует — для них 1 counts = 1 пиксель, иначе быстрый жест в резервном режиме
+  замедлялся бы до 3 раз.
+- Равномерность: пейсер на ТВ каждые 8 мс отдаёт **один** отчёт ≤ `CAP = 120` counts;
+  дробный остаток counts и накопленные пиксели переносятся между тиками; шумовой гейт
+  **1 px на накопленное** (не на событие) ничего не теряет: движение ниже порога остаётся
+  в `pending` и выйдет следующим тиком, задержка не больше 1 px. Порог 0.02 px из
+  спецификации оказался ниже дрожания тачскрина — без мёртвой зоны во ViewModel лежащий
+  палец медленно уводил бы курсор. Хвост после остановки пальца — не больше 1–2 px.
+- Колесо — дробные «щелчки» с отправкой целых (без изменений).
 
 ## Требования к UI (`ui`)
 
@@ -420,6 +454,26 @@ fun reconnectNow()
      `LazyColumn` c `key = { it.packageName }`.
 - Все строки интерфейса — по-русски, как в базе. Тёмная тема сохраняется.
 - Нельзя добавлять навигацию, библиотеки, разрешения.
+
+### Дизайн-система и обвязка экрана (`ui`, 1.5.4)
+
+Внешний вид собран в `UiKit.kt` — единственном месте, где живут палитра, типографика,
+скругления и готовые блоки; экраны берут их оттуда, а не задают стили по месту.
+
+- Палитра: графит (поверхности) + голубой акцент, тёмная тема — основная. Никаких
+  «случайных» `Color(0x...)` в экранах: только `TvColors` / `MaterialTheme.colorScheme`.
+- Блоки: `AppCard`, `SectionCard`, `SectionHeader`, `StatusPill`, `EmptyState`,
+  `OfflineNotice`, `ProgressLine`, `KeyValueRow`, `AppDimens`, `pressScale`.
+- Анимации: смена вкладок через `AnimatedContent` (fade + короткий сдвиг, 140–260 мс,
+  без «прыжков» разметки), появление панели подключения — `AnimatedVisibility`,
+  раскрытие карточек — `animateContentSize`, нажатия — `pressScale` и хаптик.
+- Верх экрана: пока связи нет — форма подключения видна на **всех** вкладках;
+  когда подключено — `ConnectedBar` (устройство, статус, «Отключить») показывается
+  на «APK», «Shell» и «Фишках», а на «Пульте» и «Мыши» скрыт: там важна каждая
+  строка под пульт и тачпад. «Отключить» не должно исчезать совсем — оно остаётся
+  на трёх вкладках.
+- Тачпад «Мыши» — крупная площадка (0.5 высоты экрана), карточка состояния в одну
+  строку (устройство · режим · состояние), ползунок чувствительности с подписями.
 
 ## Definition of done
 

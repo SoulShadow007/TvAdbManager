@@ -5,11 +5,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -17,7 +31,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,6 +62,7 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mouse
@@ -60,8 +75,6 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,32 +86,33 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -129,18 +143,22 @@ private val SHELL_PRESETS = listOf(
     "df -h"
 )
 
+/** Вкладка нижней навигации: подпись и иконка, чтобы порядок жил в одном месте. */
+private data class AppTab(val title: String, val icon: ImageVector)
+
+private val APP_TABS = listOf(
+    AppTab("Пульт", Icons.Default.Gamepad),
+    AppTab("Мышь", Icons.Default.Mouse),
+    AppTab("APK", Icons.Default.Apps),
+    AppTab("Shell", Icons.Default.Terminal),
+    AppTab("Фишки", Icons.Default.Build)
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF4FC3F7),
-                    secondary = Color(0xFF8BE9FD),
-                    background = Color(0xFF101318),
-                    surface = Color(0xFF171C24)
-                )
-            ) {
+            TvAdbTheme {
                 TvAdbScreen(vm = viewModel())
             }
         }
@@ -159,98 +177,56 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
         vm.clearError()
     }
 
-    Box(Modifier.fillMaxSize()) {
+    AppBackground {
         Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text("TV ADB Manager", fontWeight = FontWeight.SemiBold) },
-                    actions = {
-                        if (vm.updateInfo != null) {
-                            TextButton(onClick = { vm.selectTab(4) }) {
-                                Text("Обновление", color = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(end = 14.dp)
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (vm.connected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                        }
-                                    )
-                            )
-                            Text(
-                                text = if (vm.connected) "Подключено" else "Нет связи",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (vm.connected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-                    }
-                )
-            },
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = vm.selectedTab == 0,
-                        onClick = { vm.selectTab(0) },
-                        icon = { Icon(Icons.Default.Gamepad, contentDescription = null) },
-                        label = { Text("Пульт") }
-                    )
-                    NavigationBarItem(
-                        selected = vm.selectedTab == 1,
-                        onClick = { vm.selectTab(1) },
-                        icon = { Icon(Icons.Default.Mouse, contentDescription = null) },
-                        label = { Text("Мышь") }
-                    )
-                    NavigationBarItem(
-                        selected = vm.selectedTab == 2,
-                        onClick = { vm.selectTab(2) },
-                        icon = { Icon(Icons.Default.Apps, contentDescription = null) },
-                        label = { Text("APK") }
-                    )
-                    NavigationBarItem(
-                        selected = vm.selectedTab == 3,
-                        onClick = { vm.selectTab(3) },
-                        icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
-                        label = { Text("Shell") }
-                    )
-                    NavigationBarItem(
-                        selected = vm.selectedTab == 4,
-                        onClick = { vm.selectTab(4) },
-                        icon = { Icon(Icons.Default.Build, contentDescription = null) },
-                        label = { Text("Фишки") }
+            containerColor = Color.Transparent,
+            topBar = { TvAdbTopBar(vm) },
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        shape = MaterialTheme.shapes.medium,
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.primary
                     )
                 }
-            }
+            },
+            bottomBar = { TvAdbBottomBar(vm) }
         ) { padding ->
             Column(
                 modifier = Modifier
                     .padding(padding)
                     .fillMaxSize()
             ) {
-                ConnectionPanel(vm)
-                // weight(1f) обязателен: если положить вкладку прямо в Column,
-                // её fillMaxSize() меряется по всей высоте колонки и низ экрана обрезается.
+                // Строка подключённого устройства дублировала заголовок и отнимала высоту
+                // у пульта и тачпада — на этих двух вкладках её нет. Форма подключения
+                // (пока связи нет) остаётся везде, иначе подключиться было бы неоткуда,
+                // а «Отключить» доступно на APK, Shell и «Фишках».
+                val compactBarVisible = !(vm.connected && (vm.selectedTab == 0 || vm.selectedTab == 1))
+                AnimatedVisibility(
+                    visible = compactBarVisible,
+                    enter = fadeIn(tween(durationMillis = 160)) + expandVertically(tween(durationMillis = 200)),
+                    exit = fadeOut(tween(durationMillis = 120)) + shrinkVertically(tween(durationMillis = 180))
+                ) {
+                    ConnectionPanel(vm)
+                }
+
+                // weight(1f) обязателен: без него вкладка меряется по всей высоте колонки
+                // и низ экрана обрезается.
                 Box(Modifier.weight(1f)) {
-                    when (vm.selectedTab) {
-                        0 -> RemoteTab(vm)
-                        1 -> MouseTab(vm)
-                        2 -> ApkTab(vm)
-                        3 -> ShellTab(vm)
-                        else -> ToolsTab(vm)
+                    AnimatedContent(
+                        targetState = vm.selectedTab,
+                        transitionSpec = { tabTransition(initialState, targetState) },
+                        label = "tabContent"
+                    ) { tab ->
+                        when (tab) {
+                            0 -> RemoteTab(vm)
+                            1 -> MouseTab(vm)
+                            2 -> ApkTab(vm)
+                            3 -> ShellTab(vm)
+                            else -> ToolsTab(vm)
+                        }
                     }
                 }
             }
@@ -259,6 +235,7 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
         vm.confirmRequest?.let { request ->
             AlertDialog(
                 onDismissRequest = vm::dismissConfirm,
+                shape = MaterialTheme.shapes.large,
                 title = { Text(request.title) },
                 text = { Text(request.text) },
                 confirmButton = {
@@ -272,18 +249,157 @@ fun TvAdbScreen(vm: TvAdbViewModel) {
     }
 }
 
+/**
+ * Смена вкладки: короткий сдвиг в сторону движения и мягкое проявление.
+ * 200–260 мс — заметно, но не заставляет ждать.
+ */
+private fun tabTransition(from: Int, to: Int): ContentTransform {
+    val forward = to >= from
+    val shift = 12
+    return ContentTransform(
+        targetContentEnter = fadeIn(tween(durationMillis = 200)) +
+            slideInHorizontally(tween(durationMillis = 260)) { width ->
+                if (forward) width / shift else -width / shift
+            },
+        initialContentExit = fadeOut(tween(durationMillis = 140)) +
+            slideOutHorizontally(tween(durationMillis = 220)) { width ->
+                if (forward) -width / shift else width / shift
+            },
+        sizeTransform = SizeTransform(clip = true)
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TvAdbTopBar(vm: TvAdbViewModel) {
+    TopAppBar(
+        title = {
+            Column {
+                Text(
+                    text = "TV ADB Manager",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = vm.deviceName?.takeIf { it.isNotBlank() } ?: "Пульт и тачпад для телевизора",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        actions = {
+            if (vm.updateInfo != null) {
+                TextButton(onClick = { vm.selectTab(4) }) {
+                    Text("Обновление", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            ConnectionPill(vm)
+            Spacer(Modifier.width(12.dp))
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = Color.Transparent,
+            scrolledContainerColor = Color.Transparent
+        )
+    )
+}
+
+/** Состояние связи одной пилюлей: подключение «дышит», остальные состояния просто меняют цвет. */
+@Composable
+private fun ConnectionPill(vm: TvAdbViewModel) {
+    val scheme = MaterialTheme.colorScheme
+    val connecting = vm.connecting
+    val label = when {
+        connecting -> "Подключение…"
+        vm.connected -> "На связи"
+        else -> "Нет связи"
+    }
+    val color by animateColorAsState(
+        targetValue = when {
+            connecting -> scheme.secondary
+            vm.connected -> scheme.primary
+            else -> scheme.onSurfaceVariant
+        },
+        animationSpec = tween(durationMillis = 220),
+        label = "pillColor"
+    )
+
+    AnimatedContent(
+        targetState = label,
+        transitionSpec = {
+            ContentTransform(
+                targetContentEnter = fadeIn(tween(durationMillis = 180)),
+                initialContentExit = fadeOut(tween(durationMillis = 120)),
+                sizeTransform = SizeTransform(clip = false)
+            )
+        },
+        label = "pillLabel"
+    ) { text ->
+        StatusPill(text = text, color = color, pulsing = connecting)
+    }
+}
+
+@Composable
+private fun TvAdbBottomBar(vm: TvAdbViewModel) {
+    val haptic = LocalHapticFeedback.current
+    NavigationBar(
+        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        tonalElevation = 0.dp
+    ) {
+        APP_TABS.forEachIndexed { index, tab ->
+            val selected = vm.selectedTab == index
+            val iconScale by animateFloatAsState(
+                targetValue = if (selected) 1.12f else 1f,
+                animationSpec = tween(durationMillis = 180),
+                label = "tabIconScale"
+            )
+            NavigationBarItem(
+                selected = selected,
+                onClick = {
+                    if (!selected) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.selectTab(index)
+                    }
+                },
+                icon = {
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = null,
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = iconScale
+                            scaleY = iconScale
+                        }
+                    )
+                },
+                label = { Text(tab.title, maxLines = 1) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            )
+        }
+    }
+}
+
 // ---------------------------------------------------------------- подключение
 
-/** Компактная строка подключённого устройства: имя, адрес и отключение. */
+/** Компактная строка подключённого устройства: имя, статус и отключение. */
 @Composable
 private fun ConnectedBar(vm: TvAdbViewModel) {
+    val scheme = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 6.dp, bottom = 4.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(scheme.surface)
+            .border(1.dp, scheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -291,39 +407,43 @@ private fun ConnectedBar(vm: TvAdbViewModel) {
             Modifier
                 .size(8.dp)
                 .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primary)
+                .background(scheme.primary)
         )
         Column(Modifier.weight(1f)) {
             Text(
                 text = vm.deviceName ?: "Устройство",
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = vm.statusText,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = scheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
-        TextButton(onClick = vm::disconnect) { Text("Отключить") }
+        TextButton(onClick = vm::disconnect) {
+            Text("Отключить", style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 
 @Composable
 private fun ConnectionPanel(vm: TvAdbViewModel) {
     // Подключено: панель занимает одну строку, IP больше не нужен,
-    // и вкладкам остаётся почти весь экран
+    // и вкладкам остаётся почти весь экран.
     if (vm.connected) {
         ConnectedBar(vm)
         return
     }
+    val scheme = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+            .padding(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 6.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         OutlinedTextField(
@@ -332,6 +452,7 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
             label = { Text("IP приставки (:5555)") },
             singleLine = true,
             enabled = !vm.connecting,
+            shape = MaterialTheme.shapes.small,
             modifier = Modifier.fillMaxWidth()
         )
         Row(
@@ -339,8 +460,12 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = vm::connect,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.connect()
+                },
                 enabled = !vm.connecting,
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier.weight(1f)
             ) {
                 if (vm.connecting) {
@@ -352,6 +477,7 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
             OutlinedButton(
                 onClick = vm::disconnect,
                 enabled = vm.connected && !vm.connecting,
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier.weight(1f)
             ) {
                 Text("Отключиться")
@@ -359,16 +485,12 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
         }
         Text(
             text = vm.statusText,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (vm.connected) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            }
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
         )
-        if (vm.connecting) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
+        ProgressLine(visible = vm.connecting)
     }
 }
 
@@ -401,85 +523,86 @@ private fun RemoteTab(vm: TvAdbViewModel) {
         vm.sendKey(keyCode)
     }
 
-    Column(Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            item {
-                SectionCard("Навигация") {
-                    DPad(vm, sendKey)
-                }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 8.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(AppDimens.CardGap)
+    ) {
+        if (!vm.connected) {
+            item { OfflineNotice("Нет связи с ТВ — пульт оживёт сразу после подключения.") }
+        }
+        item {
+            SectionCard(title = "Навигация", icon = Icons.Default.Gamepad) {
+                DPad(vm, sendKey)
             }
-            item {
-                SectionCard("Громкость") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PillKey(
-                            icon = Icons.AutoMirrored.Filled.VolumeDown,
-                            label = "Тише",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_VOLUME_DOWN) }
-                        PillKey(
-                            icon = Icons.AutoMirrored.Filled.VolumeUp,
-                            label = "Громче",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_VOLUME_UP) }
-                        PillKey(
-                            icon = Icons.AutoMirrored.Filled.VolumeOff,
-                            label = "Mute",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_VOLUME_MUTE) }
-                    }
-                }
-            }
-            item {
-                SectionCard("Медиа") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PillKey(
-                            icon = Icons.Default.FastRewind,
-                            label = "Пред.",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_MEDIA_PREVIOUS) }
-                        PillKey(
-                            icon = Icons.Default.PlayArrow,
-                            label = "Пауза",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_MEDIA_PLAY_PAUSE) }
-                        PillKey(
-                            icon = Icons.Default.FastForward,
-                            label = "След.",
-                            enabled = vm.connected,
-                            modifier = Modifier.weight(1f)
-                        ) { sendKey(KEY_MEDIA_NEXT) }
-                    }
-                }
-            }
-            item {
-                SectionCard("Питание") {
+        }
+        item {
+            SectionCard(title = "Громкость", icon = Icons.AutoMirrored.Filled.VolumeUp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     PillKey(
-                        icon = Icons.Default.PowerSettingsNew,
-                        label = "Выключить или разбудить ТВ",
+                        icon = Icons.AutoMirrored.Filled.VolumeDown,
+                        label = "Тише",
                         enabled = vm.connected,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { sendKey(KEY_POWER) }
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_VOLUME_DOWN) }
+                    PillKey(
+                        icon = Icons.AutoMirrored.Filled.VolumeUp,
+                        label = "Громче",
+                        enabled = vm.connected,
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_VOLUME_UP) }
+                    PillKey(
+                        icon = Icons.AutoMirrored.Filled.VolumeOff,
+                        label = "Без звука",
+                        enabled = vm.connected,
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_VOLUME_MUTE) }
                 }
             }
-            item {
-                SectionCard("Текст на ТВ") {
-                    TextSection(vm)
+        }
+        item {
+            SectionCard(title = "Медиа", icon = Icons.Default.PlayArrow) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PillKey(
+                        icon = Icons.Default.FastRewind,
+                        label = "Пред.",
+                        enabled = vm.connected,
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_MEDIA_PREVIOUS) }
+                    PillKey(
+                        icon = Icons.Default.PlayArrow,
+                        label = "Пауза",
+                        enabled = vm.connected,
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_MEDIA_PLAY_PAUSE) }
+                    PillKey(
+                        icon = Icons.Default.FastForward,
+                        label = "След.",
+                        enabled = vm.connected,
+                        modifier = Modifier.weight(1f)
+                    ) { sendKey(KEY_MEDIA_NEXT) }
                 }
+            }
+        }
+        item {
+            SectionCard(title = "Питание", icon = Icons.Default.PowerSettingsNew) {
+                PillKey(
+                    icon = Icons.Default.PowerSettingsNew,
+                    label = "Выключить или разбудить ТВ",
+                    enabled = vm.connected,
+                    modifier = Modifier.fillMaxWidth()
+                ) { sendKey(KEY_POWER) }
+            }
+        }
+        item {
+            SectionCard(title = "Текст на ТВ", icon = Icons.AutoMirrored.Filled.Send) {
+                TextSection(vm)
             }
         }
     }
@@ -501,12 +624,16 @@ private fun DPad(vm: TvAdbViewModel, sendKey: (Int) -> Unit) {
             DPadKey(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Влево", vm.connected) {
                 sendKey(KEY_DPAD_LEFT)
             }
+            val okInteraction = remember { MutableInteractionSource() }
             FilledTonalButton(
                 onClick = { sendKey(KEY_DPAD_CENTER) },
                 enabled = vm.connected,
                 shape = CircleShape,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(78.dp)
+                interactionSource = okInteraction,
+                modifier = Modifier
+                    .size(80.dp)
+                    .pressScale(okInteraction, pressedScale = 0.93f)
             ) {
                 Text("OK", style = MaterialTheme.typography.titleMedium)
             }
@@ -533,12 +660,16 @@ private fun DPadKey(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         contentPadding = PaddingValues(0.dp),
-        modifier = Modifier.size(64.dp)
+        interactionSource = interaction,
+        modifier = Modifier
+            .size(66.dp)
+            .pressScale(interaction)
     ) {
         Icon(icon, contentDescription = label, modifier = Modifier.size(30.dp))
     }
@@ -553,12 +684,16 @@ private fun PillKey(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        interactionSource = interaction,
         modifier = modifier
+            .heightIn(min = 50.dp)
+            .pressScale(interaction)
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
@@ -566,37 +701,13 @@ private fun PillKey(
     }
 }
 
-/** Карточка-секция: заголовок мелким шрифтом и содержимое с одинаковыми отступами. */
-@Composable
-private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = title.uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            content()
-        }
-    }
-}
-
-
 @Composable
 private fun TextSection(vm: TvAdbViewModel) {
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -609,6 +720,7 @@ private fun TextSection(vm: TvAdbViewModel) {
                 label = { Text("Текст на ТВ") },
                 singleLine = true,
                 enabled = !vm.textBusy,
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier.weight(1f)
             )
             IconButton(
@@ -621,10 +733,18 @@ private fun TextSection(vm: TvAdbViewModel) {
                 Icon(Icons.Default.Refresh, contentDescription = "Проверить ADBKeyboard")
             }
         }
+        val sendInteraction = remember { MutableInteractionSource() }
         Button(
-            onClick = vm::sendTextFromField,
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                vm.sendTextFromField()
+            },
             enabled = !vm.textBusy && vm.connected && vm.textToSend.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth()
+            shape = MaterialTheme.shapes.small,
+            interactionSource = sendInteraction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .pressScale(sendInteraction)
         ) {
             if (vm.textBusy) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -671,34 +791,65 @@ private fun ApkTab(vm: TvAdbViewModel) {
         if (uri != null) vm.installLauncher(uri)
     }
     val filtered = vm.filteredPackages()
+    val haptic = LocalHapticFeedback.current
 
     // Вся вкладка — один LazyColumn: список пакетов получает всю высоту в любой ориентации.
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        contentPadding = PaddingValues(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 8.dp, bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(AppDimens.CardGap)
     ) {
+        item { SectionHeader("Установка") }
+
         item {
-            Button(
-                onClick = { apkPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*")) },
-                enabled = !vm.installBusy && vm.connected,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (vm.installBusy) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+            AppCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(AppDimens.CardPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("APK с телефона", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "Выберите файл — приложение поставит его на ТВ и покажет результат установки.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val installInteraction = remember { MutableInteractionSource() }
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            apkPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                        },
+                        enabled = !vm.installBusy && vm.connected,
+                        shape = MaterialTheme.shapes.small,
+                        interactionSource = installInteraction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pressScale(installInteraction)
+                    ) {
+                        if (vm.installBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (vm.installBusy) "Установка…" else "Установить APK на ТВ")
+                    }
+                    ProgressLine(visible = vm.installBusy)
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(if (vm.installBusy) "Установка…" else "Установить APK с телефона на ТВ")
             }
         }
 
+        item { SectionHeader("Лаунчер") }
+
         item {
-            Card(Modifier.fillMaxWidth()) {
+            AppCard {
                 Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(AppDimens.CardPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text("Лаунчер с телефона", style = MaterialTheme.typography.titleSmall)
                     OutlinedTextField(
@@ -707,6 +858,7 @@ private fun ApkTab(vm: TvAdbViewModel) {
                         label = { Text("Package name (можно пустым)") },
                         singleLine = true,
                         enabled = !vm.launcherBusy,
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -718,8 +870,12 @@ private fun ApkTab(vm: TvAdbViewModel) {
                         Text("Заморозить стоковый лаунчер", style = MaterialTheme.typography.bodySmall)
                     }
                     Button(
-                        onClick = { launcherPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*")) },
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            launcherPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                        },
                         enabled = !vm.launcherBusy && vm.connected,
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (vm.launcherBusy) {
@@ -728,8 +884,15 @@ private fun ApkTab(vm: TvAdbViewModel) {
                         }
                         Text(if (vm.launcherBusy) "Установка лаунчера…" else "Выбрать APK и сделать главным")
                     }
+                    ProgressLine(visible = vm.launcherBusy)
                 }
             }
+        }
+
+        item {
+            SectionHeader(
+                text = if (filtered.isEmpty()) "Приложения" else "Приложения · ${filtered.size}"
+            )
         }
 
         item {
@@ -743,6 +906,7 @@ private fun ApkTab(vm: TvAdbViewModel) {
                     onValueChange = vm::onPackageQueryChange,
                     label = { Text("Поиск пакета") },
                     singleLine = true,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1f)
                 )
                 FilterChip(
@@ -751,7 +915,10 @@ private fun ApkTab(vm: TvAdbViewModel) {
                     label = { Text(if (vm.includeSystem) "Все" else "Юзер") }
                 )
                 IconButton(
-                    onClick = vm::loadPackages,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.loadPackages()
+                    },
                     enabled = !vm.packagesLoading && vm.connected
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = "Обновить список пакетов")
@@ -759,9 +926,7 @@ private fun ApkTab(vm: TvAdbViewModel) {
             }
         }
 
-        if (vm.packagesLoading) {
-            item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        }
+        item { ProgressLine(visible = vm.packagesLoading) }
 
         vm.apkStatus?.let { status ->
             item {
@@ -775,17 +940,14 @@ private fun ApkTab(vm: TvAdbViewModel) {
 
         if (filtered.isEmpty() && !vm.packagesLoading) {
             item {
-                Text(
-                    text = if (!vm.connected) {
-                        "Подключитесь к ТВ и нажмите «Обновить список пакетов»"
+                EmptyState(
+                    icon = Icons.Default.Apps,
+                    title = if (vm.connected) "Ничего не найдено" else "Список ещё не загружен",
+                    text = if (vm.connected) {
+                        "Измените запрос или разрешите показывать системные приложения."
                     } else {
-                        "Ничего не найдено"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 16.dp)
+                        "Подключитесь к ТВ и нажмите «Обновить список пакетов»."
+                    }
                 )
             }
         }
@@ -800,50 +962,66 @@ private fun ApkTab(vm: TvAdbViewModel) {
 @Composable
 private fun AppRow(vm: TvAdbViewModel, entry: AppEntry) {
     val busy = vm.busyPackage != null
-    Card(Modifier.fillMaxWidth()) {
-        Column(
+    val scheme = MaterialTheme.colorScheme
+    AppCard {
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = entry.packageName,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = buildString {
-                    if (entry.system) append("системное · ")
-                    append(if (entry.disabled) "заморожено" else "активно")
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(scheme.primaryContainer.copy(alpha = 0.7f)),
+                contentAlignment = Alignment.Center
             ) {
-                TextButton(onClick = { vm.launchApp(entry.packageName) }, enabled = !busy) {
-                    Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Запустить", style = MaterialTheme.typography.labelMedium)
-                }
-                TextButton(onClick = { vm.requestToggleEnabled(entry) }, enabled = !busy) {
-                    Icon(
-                        imageVector = if (entry.disabled) Icons.Default.Check else Icons.Default.Block,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (entry.disabled) "Разморозить" else "Заморозить",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-                TextButton(onClick = { vm.requestUninstall(entry) }, enabled = !busy) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Удалить", style = MaterialTheme.typography.labelMedium)
+                Text(
+                    text = entry.packageName.take(1).uppercase(),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = scheme.onPrimaryContainer
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = entry.packageName,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = buildString {
+                        if (entry.system) append("системное · ")
+                        append(if (entry.disabled) "заморожено" else "активно")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(onClick = { vm.launchApp(entry.packageName) }, enabled = !busy) {
+                        Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Запустить", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(onClick = { vm.requestToggleEnabled(entry) }, enabled = !busy) {
+                        Icon(
+                            imageVector = if (entry.disabled) Icons.Default.Check else Icons.Default.Block,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (entry.disabled) "Разморозить" else "Заморозить",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    TextButton(onClick = { vm.requestUninstall(entry) }, enabled = !busy) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Удалить", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
@@ -856,6 +1034,7 @@ private fun AppRow(vm: TvAdbViewModel, entry: AppEntry) {
 @Composable
 private fun ShellTab(vm: TvAdbViewModel) {
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     val lineCount = vm.terminalLines.size
 
@@ -868,13 +1047,19 @@ private fun ShellTab(vm: TvAdbViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = AppDimens.ScreenPadding),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(top = 6.dp)
+        ) {
             items(SHELL_PRESETS) { preset ->
                 AssistChip(
-                    onClick = { vm.runShell(preset) },
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        vm.runShell(preset)
+                    },
                     label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
                 )
             }
@@ -884,44 +1069,82 @@ private fun ShellTab(vm: TvAdbViewModel) {
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Icon(
+                imageVector = Icons.Default.Terminal,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
             Text("Вывод", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { clipboard.setText(AnnotatedString(vm.terminalText())) }) {
+            TextButton(onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                clipboard.setText(AnnotatedString(vm.terminalText()))
+            }) {
                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Копировать")
+                Text("Копировать", style = MaterialTheme.typography.labelMedium)
             }
             TextButton(onClick = vm::clearTerminal) {
                 Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Очистить")
+                Text("Очистить", style = MaterialTheme.typography.labelMedium)
             }
         }
 
-        if (vm.shellBusy) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
+        ProgressLine(visible = vm.shellBusy)
 
-        LazyColumn(
-            state = listState,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            items(vm.terminalLines) { line ->
-                Text(
-                    text = line.text,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = if (line.isCommand) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    RoundedCornerShape(16.dp)
                 )
+        ) {
+            if (vm.terminalLines.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Терминал пуст",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Выберите готовую команду выше или введите свою — вывод появится здесь.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                    )
+                }
+            }
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(vm.terminalLines) { line ->
+                    Text(
+                        text = line.text,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (line.isCommand) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
             }
         }
 
@@ -937,9 +1160,17 @@ private fun ShellTab(vm: TvAdbViewModel) {
                 onValueChange = vm::onShellInputChange,
                 label = { Text("adb shell …") },
                 singleLine = true,
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier.weight(1f)
             )
-            Button(onClick = vm::runShellInput, enabled = !vm.shellBusy) {
+            Button(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    vm.runShellInput()
+                },
+                enabled = !vm.shellBusy,
+                shape = MaterialTheme.shapes.small
+            ) {
                 Text("Выполнить")
             }
         }
@@ -951,41 +1182,49 @@ private fun ShellTab(vm: TvAdbViewModel) {
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun ToolsTab(vm: TvAdbViewModel) {
+    val haptic = LocalHapticFeedback.current
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.pushFile(uri)
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(start = AppDimens.ScreenPadding, end = AppDimens.ScreenPadding, top = 8.dp, bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(AppDimens.CardGap)
     ) {
+        item { SectionHeader("Сеть") }
         item { ScanCard(vm) }
+
+        item { SectionHeader("Устройство") }
         item { StatsCard(vm) }
+
+        item { SectionHeader("Питание") }
         item { PowerCard(vm) }
+
+        item { SectionHeader("Файлы") }
         item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            SectionCard(title = "Файл на ТВ", icon = Icons.Default.UploadFile) {
+                Button(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        filePicker.launch(arrayOf("*/*"))
+                    },
+                    enabled = !vm.pushBusy && vm.connected,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Файл на ТВ", style = MaterialTheme.typography.titleSmall)
-                    Button(
-                        onClick = { filePicker.launch(arrayOf("*/*")) },
-                        enabled = !vm.pushBusy && vm.connected,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (vm.pushBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (vm.pushBusy) "Отправка файла…" else "Отправить файл в /sdcard/Download")
+                    if (vm.pushBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (vm.pushBusy) "Отправка файла…" else "Отправить в /sdcard/Download")
                 }
+                ProgressLine(visible = vm.pushBusy)
             }
         }
+
         vm.toolsStatus?.let { status ->
             item {
                 Text(
@@ -995,6 +1234,8 @@ private fun ToolsTab(vm: TvAdbViewModel) {
                 )
             }
         }
+
+        item { SectionHeader("Обновление") }
         item { UpdateCard(vm) }
     }
 }
@@ -1007,77 +1248,76 @@ private fun ToolsTab(vm: TvAdbViewModel) {
 @Composable
 private fun UpdateCard(vm: TvAdbViewModel) {
     val info = vm.updateInfo
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text("Обновление приложения", style = MaterialTheme.typography.titleSmall)
+    SectionCard(title = "Обновление приложения", icon = Icons.Default.Refresh) {
+        Text(
+            text = "Установлена версия ${vm.currentVersion}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (info != null) {
             Text(
-                text = "Установлена версия ${vm.currentVersion}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = buildString {
+                    append("Доступна версия ").append(info.versionName)
+                    if (info.apkSizeBytes > 0) {
+                        append(" · ").append(formatSize(info.apkSizeBytes))
+                    }
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.primary
             )
-            if (info != null) {
+            if (info.notes.isNotBlank()) {
                 Text(
-                    text = buildString {
-                        append("Доступна версия ").append(info.versionName)
-                        if (info.apkSizeBytes > 0) {
-                            append(" · ").append(formatSize(info.apkSizeBytes))
-                        }
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                if (info.notes.isNotBlank()) {
-                    Text(
-                        text = info.notes.lineSequence()
-                            .filter { it.isNotBlank() }
-                            .take(6)
-                            .joinToString("\n"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            if (vm.updateDownloading) {
-                LinearProgressIndicator(
-                    progress = { vm.updateProgress / 100f },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    text = "Скачано ${vm.updateProgress}%",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = info.notes.lineSequence()
+                        .filter { it.isNotBlank() }
+                        .take(6)
+                        .joinToString("\n"),
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        }
+        if (vm.updateDownloading) {
+            LinearProgressIndicator(
+                progress = { vm.updateProgress / 100f },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "Скачано ${vm.updateProgress}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { vm.checkForUpdates() },
+                enabled = !vm.updateChecking && !vm.updateDownloading,
+                shape = MaterialTheme.shapes.small
+            ) {
+                if (vm.updateChecking) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (vm.updateChecking) "Проверка…" else "Проверить обновления")
+            }
+            if (info != null) {
                 Button(
-                    onClick = { vm.checkForUpdates() },
-                    enabled = !vm.updateChecking && !vm.updateDownloading
+                    onClick = vm::downloadAndInstallUpdate,
+                    enabled = !vm.updateDownloading,
+                    shape = MaterialTheme.shapes.small
                 ) {
-                    if (vm.updateChecking) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text(if (vm.updateChecking) "Проверка…" else "Проверить обновления")
-                }
-                if (info != null) {
-                    Button(
-                        onClick = vm::downloadAndInstallUpdate,
-                        enabled = !vm.updateDownloading
-                    ) {
-                        Text("Скачать и установить")
-                    }
+                    Text("Скачать и установить")
                 }
             }
-            vm.updateMessage?.let { message ->
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-            }
+        }
+        vm.updateMessage?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
         }
     }
 }
@@ -1090,37 +1330,38 @@ private fun formatSize(bytes: Long): String {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScanCard(vm: TvAdbViewModel) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+    SectionCard(title = "Поиск ТВ в локальной сети", icon = Icons.Default.Search) {
+        Button(
+            onClick = vm::scanNetwork,
+            enabled = !vm.scanBusy,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Поиск ТВ в локальной сети", style = MaterialTheme.typography.titleSmall)
-            Button(
-                onClick = vm::scanNetwork,
-                enabled = !vm.scanBusy,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (vm.scanBusy) "Сканирование…" else "Найти ТВ (порт 5555)")
-            }
-            if (vm.scanBusy) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(
-                    text = "Проверено ${vm.scanDone} из ${vm.scanTotal}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(if (vm.scanBusy) "Сканирование…" else "Найти ТВ (порт 5555)")
+        }
+        ProgressLine(visible = vm.scanBusy)
+        if (vm.scanBusy) {
+            Text(
+                text = "Проверено ${vm.scanDone} из ${vm.scanTotal}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (vm.foundIps.isEmpty() && !vm.scanBusy) {
+            Text(
+                text = "Адреса, где открыт порт 5555, появятся здесь — нажмите на адрес, чтобы подставить его.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+            )
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            vm.foundIps.forEach { ip ->
+                AssistChip(
+                    onClick = { vm.useFoundIp(ip) },
+                    label = { Text(ip, style = MaterialTheme.typography.labelSmall) }
                 )
-            }
-            if (vm.foundIps.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    vm.foundIps.forEach { ip ->
-                        AssistChip(onClick = { vm.useFoundIp(ip) }, label = { Text(ip) })
-                    }
-                }
             }
         }
     }
@@ -1129,44 +1370,41 @@ private fun ScanCard(vm: TvAdbViewModel) {
 @Composable
 private fun StatsCard(vm: TvAdbViewModel) {
     val stats = vm.stats
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Мониторинг устройства",
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(onClick = vm::loadStats, enabled = !vm.statsBusy && vm.connected) {
-                    if (vm.statsBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text("Обновить")
+    SectionCard(
+        title = "Мониторинг устройства",
+        icon = Icons.Default.Info,
+        trailing = {
+            Button(
+                onClick = vm::loadStats,
+                enabled = !vm.statsBusy && vm.connected,
+                shape = MaterialTheme.shapes.small,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                if (vm.statsBusy) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
                 }
+                Text("Обновить", style = MaterialTheme.typography.labelMedium)
             }
-            if (vm.statsBusy) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            if (stats == null) {
-                Text(
-                    text = "Нажмите «Обновить», чтобы прочитать модель, температуру, ОЗУ и память.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                Text("${stats.manufacturer} ${stats.model}", fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Android ${stats.androidVersion} · Экран ${stats.resolution}",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Text("Температура: ${stats.tempCelsius}", style = MaterialTheme.typography.bodySmall)
-                Text("ОЗУ: ${stats.ramInfo}", style = MaterialTheme.typography.bodySmall)
-                Text("Память /data: ${stats.storageInfo}", style = MaterialTheme.typography.bodySmall)
-            }
+        }
+    ) {
+        ProgressLine(visible = vm.statsBusy)
+        if (stats == null) {
+            Text(
+                text = "Нажмите «Обновить», чтобы прочитать модель, температуру, ОЗУ и память.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            Text(
+                text = "${stats.manufacturer} ${stats.model}",
+                style = MaterialTheme.typography.titleSmall
+            )
+            KeyValueRow("Android", stats.androidVersion)
+            KeyValueRow("Экран", stats.resolution)
+            KeyValueRow("Температура", stats.tempCelsius)
+            KeyValueRow("ОЗУ", stats.ramInfo)
+            KeyValueRow("Память /data", stats.storageInfo)
         }
     }
 }
@@ -1174,37 +1412,32 @@ private fun StatsCard(vm: TvAdbViewModel) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PowerCard(vm: TvAdbViewModel) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
+    SectionCard(title = "Питание и перезагрузка", icon = Icons.Default.PowerSettingsNew) {
+        ProgressLine(visible = vm.rebootBusy)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Питание и перезагрузка", style = MaterialTheme.typography.titleSmall)
-            if (vm.rebootBusy) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            OutlinedButton(
+                onClick = { vm.requestReboot("") },
+                enabled = vm.connected && !vm.rebootBusy,
+                shape = MaterialTheme.shapes.small
             ) {
-                OutlinedButton(
-                    onClick = { vm.requestReboot("") },
-                    enabled = vm.connected && !vm.rebootBusy
-                ) {
-                    Text("Перезагрузка")
-                }
-                OutlinedButton(
-                    onClick = { vm.requestReboot("recovery") },
-                    enabled = vm.connected && !vm.rebootBusy
-                ) {
-                    Text("Recovery")
-                }
-                OutlinedButton(
-                    onClick = { vm.requestReboot("bootloader") },
-                    enabled = vm.connected && !vm.rebootBusy
-                ) {
-                    Text("Bootloader")
-                }
+                Text("Перезагрузка")
+            }
+            OutlinedButton(
+                onClick = { vm.requestReboot("recovery") },
+                enabled = vm.connected && !vm.rebootBusy,
+                shape = MaterialTheme.shapes.small
+            ) {
+                Text("Recovery")
+            }
+            OutlinedButton(
+                onClick = { vm.requestReboot("bootloader") },
+                enabled = vm.connected && !vm.rebootBusy,
+                shape = MaterialTheme.shapes.small
+            ) {
+                Text("Bootloader")
             }
         }
     }

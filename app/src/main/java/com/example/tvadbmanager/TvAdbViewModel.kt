@@ -14,8 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.hypot
-import kotlin.math.roundToInt
+import java.util.Locale
 
 /** Насколько готов инжектор мыши на ТВ. */
 enum class MouseState(val title: String) {
@@ -67,28 +66,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
          * каждые пару миллиметров хода пальца, как на ноутбуке.
          */
         const val SCROLL_STEP_PER_SCREEN = 3f
-
-        /**
-         * Сколько counts получает указатель за полный проход пальца по площадке
-         * при чувствительности 1.0.
-         *
-         * Привязано не к разрешению ТВ, а к «эталонному» экрану 1080p: настоящая
-         * USB-мышь тоже считает counts, поэтому на 4K указатель едет так же быстро
-         * в пикселях и медленнее относительно кадра — как у физической мыши.
-         */
-        const val POINTER_COUNTS_PER_PAD = 1700f
-
-        /** Во сколько раз ускоряется указатель на самом быстром движении пальца. */
-        const val POINTER_ACCEL_MAX = 1.9f
-
-        /** Скорость пальца (counts/мс), после которой ускорение выходит на максимум. */
-        const val POINTER_ACCEL_REF_SPEED = 5.5f
-
-        /** Сглаживание скорости: гасит дрожание, но не отстаёт от резких движений. */
-        const val POINTER_SPEED_SMOOTHING = 0.35f
-
-        /** Мёртвая зона за событие: дрожание пальца не должно дёргать указатель. */
-        const val POINTER_DEAD_ZONE = 0.0012f
 
         /** Сколько раз пробуем поднять инжектор, прежде чем показать ошибку. */
         const val MOUSE_START_ATTEMPTS = 3
@@ -887,7 +864,13 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     var mouseDiagnostics by mutableStateOf("")
         private set
 
-    /** Чувствительность тачпада: 1.6 — полный проход пальцем ≈ полтора экрана 1080p. */
+    /**
+     * Чувствительность тачпада: 1.0 — полный проход пальца по площадке = ровно
+     * ширина (и отдельно высота) экрана ТВ; 0.5 — половина, 3.5 — три с половиной.
+     *
+     * Ускорение не наше: система сама разгоняет HID-мышь, поэтому тачпад только
+     * заказывает перемещение в пикселях, а компенсирует систему инжектор на ТВ.
+     */
     var sensitivity by mutableStateOf(prefs.getFloat(KEY_SENSITIVITY, 1.6f))
         private set
 
@@ -904,16 +887,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Когда последний раз пробовали поднять инжектор: защита от шторма попыток. */
     private var lastMouseAttemptAt = 0L
-
-    /** Дробный остаток движения: микро-движения не теряются между событиями тачпада. */
-    private var pointerRemainderX = 0f
-    private var pointerRemainderY = 0f
-
-    /** Когда последний раз считали скорость пальца — для нелинейного ускорения. */
-    private var lastPointerMoveAt = 0L
-
-    /** Сглаженная скорость пальца в counts/мс. */
-    private var smoothedPointerSpeed = 0f
 
     /** Дробные «щелчки» колеса: на ТВ уходят только целые. */
     private var wheelAccum = 0f
@@ -1062,6 +1035,9 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "Запуск: напрямую из shell, root не использовался"
             }
             lines += "События: ${injector.eventsText()}"
+            lines += "Тачпад: ${String.format(Locale.US, "%.1f", sensitivity)}× —" +
+                " полный проход площадки = ${String.format(Locale.US, "%.1f", sensitivity)} экрана" +
+                " (ускорение системы компенсируется на ТВ)"
             startup?.uhidNode?.let { lines += "/dev/uhid: $it" }
             startup?.uinputNode?.let { lines += "/dev/uinput: $it" }
             if (!injector.systemCursor) {
@@ -1106,10 +1082,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Новый инжектор — новая физика: накопленные остатки от старого канала не тащим. */
     private fun resetPointerPhysics() {
-        pointerRemainderX = 0f
-        pointerRemainderY = 0f
-        lastPointerMoveAt = 0L
-        smoothedPointerSpeed = 0f
         wheelAccum = 0f
     }
 
@@ -1212,65 +1184,32 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Движение пальца по площадке: dx/dy — доля её ширины и высоты.
      *
-     * Физика как у ноутбука: скорость превращается в усиление (медленно — точно,
-     * быстро — далеко), дрожание отсекается мёртвой зоной, дробные counts копятся.
-     * Гейн не зависит от разрешения ТВ: настоящая мышь тоже считает counts, поэтому
-     * на 4K указатель не «улетает» вдвое быстрее.
+     * Физика как у ноутбука, но без собственного ускорения. Считаем, сколько пикселей
+     * экрана ТВ должен пройти курсор:
+     *
+     * ```
+     * dxPx = dxFrac * screenWidth  * sensitivity
+     * dyPx = dyFrac * screenHeight * sensitivity
+     * ```
+     *
+     * и отдаём это инжектору как заказ. Ни мёртвой зоны, ни boost здесь больше нет:
+     * раньше boost складывался с системным ускорением Android (до 3×) — отсюда был
+     * перелёт через экран, а мёртвая зона выбрасывала медленное движение целиком.
+     * Теперь система компенсируется на ТВ (`PointerPhysics`), а дробные пиксели копит
+     * пейсер инжектора, поэтому медленный дрейф идёт мелкими ровными шагами.
      */
     fun touchpadMove(dxFrac: Float, dyFrac: Float) {
         val injector = liveInjector() ?: return
-        if (hypot(dxFrac, dyFrac) < POINTER_DEAD_ZONE) return
-
-        val now = SystemClock.elapsedRealtime()
-        val elapsed = if (lastPointerMoveAt == 0L) {
-            16f
-        } else {
-            (now - lastPointerMoveAt).coerceIn(4L, 80L).toFloat()
-        }
-        lastPointerMoveAt = now
-
-        var dx = dxFrac * POINTER_COUNTS_PER_PAD * sensitivity
-        var dy = dyFrac * POINTER_COUNTS_PER_PAD * sensitivity
-
-        // Нелинейное ускорение по сглаженной скорости пальца.
-        val speed = hypot(dx, dy) / elapsed
-        smoothedPointerSpeed += (speed - smoothedPointerSpeed) * POINTER_SPEED_SMOOTHING
-        val boost = 1f + (POINTER_ACCEL_MAX - 1f) *
-            (smoothedPointerSpeed / POINTER_ACCEL_REF_SPEED).coerceIn(0f, 1f)
-        dx *= boost
-        dy *= boost
-
-        // Дробную часть копим: иначе медленное точное движение терялось бы целиком.
-        pointerRemainderX += dx
-        pointerRemainderY += dy
-        val stepX = pointerRemainderX.toInt()
-        val stepY = pointerRemainderY.toInt()
-        pointerRemainderX -= stepX
-        pointerRemainderY -= stepY
-        if (stepX != 0 || stepY != 0) {
-            injector.move(stepX.toFloat(), stepY.toFloat())
-        }
+        if (dxFrac == 0f && dyFrac == 0f) return
+        // Логический размер экрана из READY: по нему же Android клампит курсор.
+        val width = injector.screenWidth.coerceAtLeast(1).toFloat()
+        val height = injector.screenHeight.coerceAtLeast(1).toFloat()
+        injector.move(dxFrac * width * sensitivity, dyFrac * height * sensitivity)
     }
 
-    /** Досылает остаток накопленного движения — вызывается, когда палец оторвался. */
+    /** Досылает накопленное движение — вызывается, когда палец оторвался. */
     fun touchpadSettle() {
-        val injector = liveInjector() ?: return
-        flushPointerRemainder(injector)
-        injector.flush()
-        lastPointerMoveAt = 0L
-        smoothedPointerSpeed = 0f
-    }
-
-    /** Остаток меньше пикселя не выбрасываем: округляем и досылаем. */
-    private fun flushPointerRemainder(injector: MouseInjector) {
-        val dx = pointerRemainderX.roundToInt()
-        val dy = pointerRemainderY.roundToInt()
-        pointerRemainderX = 0f
-        pointerRemainderY = 0f
-        if (dx != 0 || dy != 0) {
-            injector.move(dx.toFloat(), dy.toFloat())
-            injector.flush()
-        }
+        liveInjector()?.flush()
     }
 
     /** Клик в текущей точке указателя: палец тапнул по площадке. */
@@ -1281,7 +1220,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             reportMessage(noInjectorReason())
             return
         }
-        flushPointerRemainder(injector)
         injector.click()
     }
 
@@ -1293,7 +1231,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             reportMessage(noInjectorReason())
             return
         }
-        flushPointerRemainder(injector)
         injector.rightClick()
     }
 
@@ -1304,7 +1241,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             reportMessage(noInjectorReason())
             return
         }
-        flushPointerRemainder(injector)
         injector.press()
     }
 

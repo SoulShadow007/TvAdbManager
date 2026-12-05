@@ -118,7 +118,7 @@ class MouseInjector(
 
     // ------------------------------------------------------------- команды
 
-    /** Сдвигает указатель относительно: dx/dy — counts (примерно пиксели ТВ). */
+    /** Сдвигает указатель: dx/dy — на сколько ПИКСЕЛЕЙ экрана ТВ должен пройти курсор. */
     fun move(dx: Float, dy: Float) {
         if (closed.get()) return
         if (dx == 0f && dy == 0f) return
@@ -132,7 +132,12 @@ class MouseInjector(
         }
     }
 
-    /** Досылает накопленный остаток немедленно: палец оторвался или начинается клик. */
+    /**
+     * Досылает накопленный остаток немедленно: палец оторвался или начинается клик.
+     *
+     * Срок сбрасывается в ноль, поэтому писатель отправит движение раньше любых
+     * кнопок: клик должен случиться там, куда курсор уже доехал, а не там, где был.
+     */
     fun flush() {
         if (closed.get()) return
         lock.lock()
@@ -243,20 +248,27 @@ class MouseInjector(
     /**
      * Что отправить следующим.
      *
-     * Приоритет: кнопки/колесо → движение, срок которого наступил. Если ждать нечего,
-     * поток спит до первого события — таймера нет, поэтому «остаток при остановке пальца»
-     * уходит на ближайшем пробуждении (`flush()` обнуляет срок).
+     * Приоритет: движение, которое уже пора или которое велел дослать `flush()` →
+     * кнопки/колесо → движение по сроку. Если ждать нечего, поток спит до первого
+     * события — таймера нет, поэтому «остаток при остановке пальца» уходит на
+     * ближайшем пробуждении (`flush()` обнуляет срок).
+     *
+     * Движение раньше кнопок именно при `flush()`: иначе `C`/`R` обгоняли последний
+     * `M`, и клик приходился на прежнюю позицию курсора.
      */
     private fun nextCommand(): String {
         lock.lock()
         try {
             while (true) {
                 if (closed.get()) return "Q"
-                controls.removeFirstOrNull()?.let { return it }
                 val now = SystemClock.elapsedRealtime()
+                if (lastMoveAt == 0L && (pendingDx != 0f || pendingDy != 0f)) {
+                    return takeMoveLocked(now)
+                }
+                controls.removeFirstOrNull()?.let { return it }
                 if (pendingDx != 0f || pendingDy != 0f) {
                     val due = lastMoveAt + MOVE_INTERVAL_MS
-                    if (lastMoveAt == 0L || now >= due) {
+                    if (now >= due) {
                         return takeMoveLocked(now)
                     }
                     signal.await((due - now).coerceAtLeast(1L), TimeUnit.MILLISECONDS)

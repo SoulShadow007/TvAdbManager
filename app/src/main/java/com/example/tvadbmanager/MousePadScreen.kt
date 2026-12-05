@@ -1,14 +1,24 @@
 package com.example.tvadbmanager
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,7 +34,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,11 +49,10 @@ import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -125,10 +133,10 @@ fun MousePadScreen(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        // Площадка забирает примерно 40% высоты вкладки: на телефоне это ~250–300 dp,
-        // на планшете — ровно столько, сколько не жалко. Остальное докручивается
-        // страницей, поэтому на маленьких экранах ничего не обрезается.
-        val padHeight = (maxHeight * 0.42f).coerceIn(190.dp, 340.dp)
+        // Площадка забирает примерно половину высоты вкладки: на телефоне это ~280–380 dp.
+        // Карточка состояния сжалась до одной строки, и эта высота досталась тачпаду,
+        // а остальное докручивается страницей — на маленьких экранах ничего не обрезается.
+        val padHeight = (maxHeight * 0.5f).coerceIn(230.dp, 420.dp)
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -170,128 +178,72 @@ private fun mouseAccent(state: MouseState): Color = when (state) {
 }
 
 /**
- * Человеческое объяснение состояния: состояние инжектора — это ещё не ответ
- * на вопрос «почему тачпад молчит».
- */
-@Composable
-private fun mouseStateExplanation(vm: TvAdbViewModel): String = when (vm.mouseState) {
-    MouseState.OFF -> if (vm.connected) {
-        "Курсор ещё не поднят: коснитесь площадки — приложение попробует снова."
-    } else {
-        "Сначала подключитесь к ТВ: без связи тачпад ничего не отправит."
-    }
-    MouseState.STARTING -> "Готовлю курсор на телевизоре — обычно это меньше секунды."
-    MouseState.LIVE -> "Курсор на экране ТВ: ведите палец по площадке, стрелка поедет."
-    MouseState.LOST -> "Связь с ТВ пропала. Переподключаюсь сам — курсор вернётся."
-    MouseState.ERROR -> vm.mouseStatus
-        ?.takeIf { it.isNotBlank() }
-        ?.let { "Курсор не поднялся: $it" }
-        ?: "Курсор не поднялся: нажмите «Переподключить»."
-}
-
-/**
- * Компактная карточка: с каким ТВ говорим, в каком состоянии курсор и каким
- * способом он сейчас двигается. Это первое, что нужно видеть, не читая логов.
+ * Строка состояния канала: устройство · режим · состояние.
+ *
+ * Раньше под карточкой была ещё подсказка «курсор на экране ТВ…», но она повторяла
+ * текст внутри площадки и отнимала высоту у тачпада — теперь всё в одной строке.
  */
 @Composable
 private fun MouseConnectionCard(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     val accent = mouseAccent(vm.mouseState)
-    val subtitle = buildString {
-        append(vm.mouseState.title)
-        vm.mouseStatus?.takeIf { it.isNotBlank() }?.let {
-            append(" · ")
-            append(it)
-        }
+    val statusLine = buildString {
+        append(vm.deviceName?.takeIf { it.isNotBlank() } ?: "ТВ не подключён")
+        vm.mouseMode.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
+        append(" · ").append(vm.mouseState.title)
+        vm.mouseStatus?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
     }
     val canRetry = vm.mouseState == MouseState.ERROR || vm.mouseState == MouseState.LOST
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = scheme.surface)
-    ) {
-        Column(
+    AppCard(modifier = modifier, tonal = true) {
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    Modifier
-                        .size(9.dp)
-                        .clip(CircleShape)
-                        .background(accent)
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = vm.deviceName ?: "Телевизор не подключён",
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (vm.connecting || vm.mouseState == MouseState.STARTING) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 1.8.dp
-                    )
-                }
-                MouseModeBadge(vm.mouseMode)
-            }
-
-            Text(
-                text = mouseStateExplanation(vm),
-                style = MaterialTheme.typography.bodySmall,
-                color = scheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(accent)
             )
-
+            AnimatedContent(
+                targetState = statusLine,
+                transitionSpec = {
+                    ContentTransform(
+                        targetContentEnter = fadeIn(tween(durationMillis = 200)),
+                        initialContentExit = fadeOut(tween(durationMillis = 120)),
+                        sizeTransform = SizeTransform(clip = false)
+                    )
+                },
+                label = "mouseStatusLine",
+                modifier = Modifier.weight(1f)
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (vm.connecting || vm.mouseState == MouseState.STARTING) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+            }
             if (canRetry) {
-                TextButton(
-                    onClick = vm::reconnectNow,
-                    enabled = !vm.connecting,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (vm.connecting) "Переподключаюсь…" else "Переподключить")
+                IconButton(onClick = vm::reconnectNow, enabled = !vm.connecting) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Переподключить",
+                        tint = scheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
     }
-}
-
-/** Каким способом двигается курсор: «системная мышь», резервный режим и т.п. */
-@Composable
-private fun MouseModeBadge(mode: String) {
-    if (mode.isBlank()) return
-    val scheme = MaterialTheme.colorScheme
-    Text(
-        text = "режим: $mode",
-        style = MaterialTheme.typography.labelSmall,
-        color = scheme.primary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .widthIn(max = 150.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(scheme.primary.copy(alpha = 0.13f))
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-    )
 }
 
 // -------------------------------------------------------------------- тачпад
@@ -732,6 +684,7 @@ private fun PrimaryPadButton(
 ) {
     val shape = RoundedCornerShape(16.dp)
     val padding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+    val interaction = remember { MutableInteractionSource() }
     val content: @Composable () -> Unit = {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -757,7 +710,10 @@ private fun PrimaryPadButton(
             enabled = enabled,
             shape = shape,
             contentPadding = padding,
-            modifier = modifier.height(58.dp)
+            interactionSource = interaction,
+            modifier = modifier
+                .height(58.dp)
+                .pressScale(interaction)
         ) { content() }
 
         PadButtonTone.Tonal -> FilledTonalButton(
@@ -765,7 +721,10 @@ private fun PrimaryPadButton(
             enabled = enabled,
             shape = shape,
             contentPadding = padding,
-            modifier = modifier.height(58.dp)
+            interactionSource = interaction,
+            modifier = modifier
+                .height(58.dp)
+                .pressScale(interaction)
         ) { content() }
     }
 }
@@ -778,12 +737,16 @@ private fun SecondaryPadButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(14.dp),
         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
-        modifier = modifier.height(52.dp)
+        interactionSource = interaction,
+        modifier = modifier
+            .height(54.dp)
+            .pressScale(interaction)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -798,6 +761,23 @@ private fun SecondaryPadButton(
 // ------------------------------------------------------------------ скорость
 
 /**
+ * Границы слайдера спрашиваем у физики, а не держим числа в UI.
+ *
+ * ViewModel сам коэрцит значение в [TvAdbViewModel.updateSensitivity], поэтому
+ * крайние значения дают настоящий диапазон. После опроса чувствительность
+ * возвращается как была — у пользователя ничего не меняется.
+ */
+private fun TvAdbViewModel.readSensitivityRange(): ClosedFloatingPointRange<Float> {
+    val saved = sensitivity
+    updateSensitivity(Float.MAX_VALUE)
+    val top = sensitivity
+    updateSensitivity(-Float.MAX_VALUE)
+    val bottom = sensitivity
+    updateSensitivity(saved)
+    return if (top > bottom) bottom..top else saved..saved
+}
+
+/**
  * Скорость курсора: одно значение, которое реально меняет ощущение тачпада.
  * Слева «точнее» (медленнее, но легче попасть), справа «быстрее».
  * Значение уезжает в ViewModel и сохраняется в настройках.
@@ -805,11 +785,18 @@ private fun SecondaryPadButton(
 @Composable
 private fun SensitivityControl(vm: TvAdbViewModel) {
     val scheme = MaterialTheme.colorScheme
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = scheme.surface)
-    ) {
+    val haptic = LocalHapticFeedback.current
+    // Диапазон живёт в ViewModel: поменяет физика границы — слайдер поедет за ней.
+    // Границы спрашиваем в эффекте, а не в композиции: опрос трогает состояние
+    // ViewModel, и писать в него во время композиции нельзя.
+    var range by remember(vm) { mutableStateOf<ClosedFloatingPointRange<Float>?>(null) }
+    LaunchedEffect(vm) {
+        if (range == null) range = vm.readSensitivityRange()
+    }
+    // Пустой диапазон рисовать нельзя: Material3 делит на его ширину.
+    val bounds = range?.takeIf { it.start < it.endInclusive }
+
+    AppCard {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -825,12 +812,23 @@ private fun SensitivityControl(vm: TvAdbViewModel) {
                     style = MaterialTheme.typography.labelMedium,
                     color = scheme.onSurfaceVariant
                 )
-                Slider(
-                    value = vm.sensitivity,
-                    onValueChange = vm::updateSensitivity,
-                    valueRange = 0.5f..3.5f,
-                    modifier = Modifier.weight(1f)
-                )
+                if (bounds == null) {
+                    // Первый кадр: слайдер появится сразу, как только ViewModel
+                    // сообщит свои границы. Место держим, чтобы строка не прыгала.
+                    Spacer(Modifier.weight(1f))
+                } else {
+                    Slider(
+                        value = vm.sensitivity.coerceIn(bounds),
+                        onValueChange = vm::updateSensitivity,
+                        onValueChangeFinished = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        },
+                        valueRange = bounds,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                // Значение меняется на каждый тик пальца: анимация текста здесь
+                // только рябила бы, поэтому цифра живая, без переходов.
                 Text(
                     text = String.format("%.1f×", vm.sensitivity),
                     style = MaterialTheme.typography.labelLarge,
@@ -886,8 +884,13 @@ private fun DiagnosticsCard(vm: TvAdbViewModel) {
         expanded = expanded,
         onToggle = { expanded = !expanded }
     ) {
+        // Подсказку «ведите палец…» здесь не повторяем: она живёт на площадке,
+        // а тут нужен только факт состояния и причина, если что-то не поднялось.
         Text(
-            text = mouseStateExplanation(vm),
+            text = buildString {
+                append("Состояние: ").append(vm.mouseState.title)
+                vm.mouseStatus?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
+            },
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant
         )
@@ -1049,8 +1052,8 @@ private fun GestureRow(icon: ImageVector, title: String, text: String) {
  * Карточка с заголовком, которая раскрывается по тапу.
  *
  * Название и подпись всегда на месте — состояние видно, даже когда карточка
- * свёрнута. Chevron поворачивается, содержимое появляется без анимации размера,
- * чтобы не дёргать тачпад, если он рядом.
+ * свернута. Chevron поворачивается, содержимое раскрывается по высоте: карточка
+ * не прыгает, а плавно отдаёт место соседям.
  */
 @Composable
 private fun ExpandableCard(
@@ -1061,22 +1064,22 @@ private fun ExpandableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
     val chevron by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = tween(durationMillis = 200),
         label = "chevron"
     )
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = scheme.surface)
-    ) {
+    AppCard(modifier = Modifier.animateContentSize()) {
         Column(Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggle)
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onToggle()
+                    }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1101,7 +1104,11 @@ private fun ExpandableCard(
                     modifier = Modifier.graphicsLayer { rotationZ = chevron }
                 )
             }
-            if (expanded) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = fadeIn(tween(durationMillis = 160)) + expandVertically(tween(durationMillis = 200)),
+                exit = fadeOut(tween(durationMillis = 120)) + shrinkVertically(tween(durationMillis = 180))
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

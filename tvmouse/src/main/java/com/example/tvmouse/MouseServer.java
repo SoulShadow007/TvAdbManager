@@ -19,9 +19,12 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Инжектор мыши, который живёт на самом ТВ и запускается через app_process.
@@ -51,13 +54,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <h3>Handshake</h3>
  * <pre>
  *   INFO &lt;строка диагностики&gt;   (несколько строк, по-русски)
+ *   INFO pointer_speed=0 scale=1.000 low=500.000 high=3000.000 accel=3.000 source=dumpsys
+ *   INFO display=1920x1080 logical=1920x1080
+ *   INFO physics=linear-v1 cap=120 tick=8ms
  *   READY &lt;w&gt; &lt;h&gt; &lt;uhid|uinput|hover|touch&gt;
  * </pre>
  * При смене слоя на ходу печатается {@code MODE <режим>}, при отказе — {@code ERR <текст>}.
  *
  * <h3>Команды (stdin, по строке)</h3>
  * <pre>
- *   M dx dy — сдвинуть указатель (относительно, counts);
+ *   M dx dy — сдвинуть указатель (относительно, ПИКСЕЛИ экрана);
  *   D / U   — нажать / отпустить левую кнопку;
  *   C       — клик левой (D + U);
  *   R       — клик правой;
@@ -65,6 +71,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   P       — ping: в ответ PONG со счётчиками принятых/отклонённых событий;
  *   Q       — выйти.
  * </pre>
+ *
+ * <h3>Физика: почему не «отправить counts как пришли»</h3>
+ * {@code InputReader} прогоняет любую REL-мышь (и нашу UHID) через
+ * {@code PointerVelocityControl}: на быстром движении он умножает дельту до
+ * {@code acceleration} раз, а {@code scale = 2^(pointer_speed/4)} входит дважды.
+ * Поэтому {@code M} — это заказ в пикселях, а {@link PointerPhysics} решает обратную
+ * задачу и выдаёт counts, которые после системы дают ровно заказанное. Ход идёт не по
+ * приходу команды, а тиками по 8 мс: телефон может прислать пачку, а на ТВ отчёты всё
+ * равно уходят равномерно — скорость для {@code VelocityTracker} остаётся ровной.
  */
 public final class MouseServer {
 
@@ -128,16 +143,31 @@ public final class MouseServer {
     private static int screenWidth = 1920;
     private static int screenHeight = 1080;
 
-    /** Активный слой. */
-    private static Pointer pointer;
-    /** Режим для handshake и для смены на ходу: uhid|uinput|hover|touch. */
-    private static String mode = "blocked";
+    /**
+     * Один замок на всё, что пишет в устройство.
+     *
+     * Писателей два: поток команд (кнопки, колесо) и пейсер движения. HID-отчёт всегда
+     * содержит текущее состояние кнопок, поэтому вклинивание пейсера между нажатием и
+     * отпусканием безопасно — но оба обязаны видеть один и тот же {@link #pointer}.
+     */
+    private static final Object deviceLock = new Object();
 
-    /** Дробные остатки: телефон шлёт counts, а HID принимает целые. */
+    /** Активный слой. Меняется в {@link #degrade()}, читается из обоих потоков. */
+    private static volatile Pointer pointer;
+    /** Режим для handshake и для смены на ходу: uhid|uinput|hover|touch. */
+    private static volatile String mode = "blocked";
+
+    /** Накопленное движение в ПИКСЕЛЯХ экрана: пейсер превращает его в counts по тику. */
     private static float pendingX;
     private static float pendingY;
     private static double pendingWheel;
     private static long downTime;
+
+    /** Обратная функция системного ускорения и равномерная подача отчётов. */
+    private static final PointerPhysics physics = new PointerPhysics();
+
+    /** Пейсер живёт, пока жив процесс инжектора. */
+    private static volatile boolean pacing;
 
     private static boolean reportedLoss;
     private static int consecutiveFailures;
@@ -162,6 +192,10 @@ public final class MouseServer {
                 + ", " + abi() + ")");
         diagnostics.add(identity());
         diagnostics.add("SELinux: " + selinuxState());
+
+        // Параметры ускорения читаем ДО создания указателя: логический размер экрана
+        // нужен и для климпа курсора, и для пересчёта «доля площадки → пиксели».
+        readSystemPointer(diagnostics);
 
         pointer = openUhid(diagnostics);
         if (pointer == null) {
@@ -190,11 +224,23 @@ public final class MouseServer {
         for (String line : diagnostics) {
             System.out.println("INFO " + line);
         }
+        // Машиночитаемые строки: по ним видно, с какими параметрами считает физика.
+        System.out.println("INFO " + physicsInfoLine());
+        System.out.println("INFO display=" + screenWidth + "x" + screenHeight
+                + " logical=" + screenWidth + "x" + screenHeight);
+        System.out.println("INFO physics=linear-v1 cap=" + (int) PointerPhysics.CAP_COUNTS
+                + " tick=" + PointerPhysics.TICK_MS + "ms");
         System.out.println("READY " + screenWidth + " " + screenHeight + " " + mode);
         System.out.flush();
 
-        loop();
-        closeQuietly();
+        startPacer();
+        startPointerWatcher();
+        try {
+            loop();
+        } finally {
+            pacing = false;
+            closeQuietly();
+        }
     }
 
     // ------------------------------------------------------------------ цикл
@@ -223,12 +269,15 @@ public final class MouseServer {
             switch (command) {
                 case 'Q':
                     return false;
-                case 'P':
-                    System.out.println("PONG mode=" + mode
-                            + " sent=" + pointer.sent()
-                            + " failed=" + pointer.failed());
+                case 'P': {
+                    // Слой могли сменить на ходу: читаем ссылку один раз.
+                    Pointer current = pointer;
+                    long sent = current == null ? 0L : current.sent();
+                    long failed = current == null ? 0L : current.failed();
+                    System.out.println("PONG mode=" + mode + " sent=" + sent + " failed=" + failed);
                     System.out.flush();
                     return true;
+                }
                 case 'M':
                     return move(line);
                 case 'S':
@@ -243,7 +292,7 @@ public final class MouseServer {
                     click(BUTTON_LEFT);
                     return true;
                 case 'R':
-                    deliver(pointer.rightClick());
+                    rightClick();
                     return true;
                 default:
                     return true;
@@ -254,25 +303,33 @@ public final class MouseServer {
         }
     }
 
+    /**
+     * Команда движения: только копим пиксели, отчёт отсюда не уходит.
+     *
+     * Пишет пейсер, ровно один раз в 8 мс. Если писать сразу по команде, пачка команд,
+     * пришедшая по Wi-Fi, стала бы пачкой HID-отчётов почти без паузы, а
+     * {@code VelocityTracker} на ТВ посчитал бы по ним скачок скорости — и системное
+     * ускорение сработало бы непредсказуемо.
+     */
     private static boolean move(String line) {
         String[] parts = line.split("\\s+");
         if (parts.length < 3) {
             return true;
         }
+        float dx;
+        float dy;
         try {
-            pendingX += Float.parseFloat(parts[1]);
-            pendingY += Float.parseFloat(parts[2]);
+            dx = Float.parseFloat(parts[1]);
+            dy = Float.parseFloat(parts[2]);
         } catch (NumberFormatException error) {
             return true;
         }
-        // Копим дробную часть: для HID/uinput нужны целые counts, иначе
-        // медленное точное движение пальца терялось бы целиком.
-        int stepX = (int) pendingX;
-        int stepY = (int) pendingY;
-        pendingX -= stepX;
-        pendingY -= stepY;
-        if (stepX != 0 || stepY != 0) {
-            deliver(pointer.move(stepX, stepY));
+        if (dx == 0f && dy == 0f) {
+            return true;
+        }
+        synchronized (deviceLock) {
+            pendingX += dx;
+            pendingY += dy;
         }
         return true;
     }
@@ -292,13 +349,25 @@ public final class MouseServer {
         int whole = (int) pendingWheel;
         pendingWheel -= whole;
         if (whole != 0) {
-            deliver(pointer.wheel(whole));
+            synchronized (deviceLock) {
+                Pointer current = pointer;
+                if (current == null) {
+                    return true;
+                }
+                deliver(current.wheel(whole));
+            }
         }
         return true;
     }
 
     private static boolean sendButton(int button, boolean pressed) {
-        deliver(pointer.button(button, pressed));
+        synchronized (deviceLock) {
+            Pointer current = pointer;
+            if (current == null) {
+                return true;
+            }
+            deliver(current.button(button, pressed));
+        }
         return true;
     }
 
@@ -308,6 +377,105 @@ public final class MouseServer {
         // не успевает увидеть клик и считает его дрожанием.
         sleep(28);
         sendButton(button, false);
+    }
+
+    private static void rightClick() {
+        synchronized (deviceLock) {
+            Pointer current = pointer;
+            if (current == null) {
+                return;
+            }
+            deliver(current.rightClick());
+        }
+    }
+
+    // ---------------------------------------------------------------- пейсер
+
+    /**
+     * Равномерная подача движения: раз в 8 мс накопленные пиксели превращаются в counts.
+     *
+     * Это единственное место, где тикает физика. Частота 125 Гц как у USB-мыши: при
+     * 60 Гц композиции на кадр приходится два отчёта, курсор не «зудит». Тайминг задаёт
+     * ТВ, а не сеть, поэтому {@code VelocityTracker} видит ровную скорость.
+     */
+    private static void startPacer() {
+        pacing = true;
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long next = SystemClock.uptimeMillis();
+                // Первый тик считаем как обычные 8 мс, а не как «прошло 0 мс»: иначе
+                // мгновенная скорость на старте завысилась бы и компенсация недодала.
+                long lastTick = next - PointerPhysics.TICK_MS;
+                while (pacing) {
+                    long now = SystemClock.uptimeMillis();
+                    float dt = (now - lastTick) / 1000f;
+                    lastTick = now;
+                    try {
+                        tickOnce(now, dt);
+                    } catch (Throwable error) {
+                        // Пейсер не должен умирать из-за одного сбоя: без него тачпад нем.
+                        notice("ERR pacer: " + error);
+                    }
+                    next += PointerPhysics.TICK_MS;
+                    long wait = next - SystemClock.uptimeMillis();
+                    if (wait > 0) {
+                        sleep(wait);
+                    } else {
+                        // Отстали (degrade, тяжёлый кадр) — не догоняем пачкой отчётов.
+                        next = SystemClock.uptimeMillis();
+                    }
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.setName("tvmouse-pacer");
+        thread.start();
+    }
+
+    /**
+     * Один тик: pending (пиксели) → counts → ровно один отчёт в устройство.
+     *
+     * Компенсация системного ускорения нужна только слоям, которые ядро отдаёт
+     * {@code CursorInputMapper}: {@code uhid} и {@code uinput} — это настоящие REL-мыши.
+     * В hover/touch MotionEvent инжектится прямо в приложение, {@code VelocityControl}
+     * не участвует, поэтому там 1 counts = 1 пиксель (иначе быстрый жест в резервном
+     * режиме замедлялся бы вплоть до 3 раз).
+     */
+    private static void tickOnce(long now, float dt) {
+        float dx;
+        float dy;
+        boolean compensated;
+        synchronized (deviceLock) {
+            if (pointer == null) {
+                return;
+            }
+            dx = pendingX;
+            dy = pendingY;
+            String currentMode = mode;
+            compensated = "uhid".equals(currentMode) || "uinput".equals(currentMode);
+        }
+        if (dx == 0f && dy == 0f) {
+            return;
+        }
+        int[] step = physics.tick(dx, dy, dt, now, compensated);
+        if (step == null) {
+            // Шум: движение не потребляем, оно остаётся в pending до следующего тика.
+            return;
+        }
+        synchronized (deviceLock) {
+            Pointer current = pointer;
+            if (current == null) {
+                return;
+            }
+            // pending уменьшаем всегда, когда физика его учла (даже если counts < 1:
+            // дробь уже в остатке, иначе на следующем тике она посчиталась бы дважды).
+            pendingX -= dx;
+            pendingY -= dy;
+            if (step[0] != 0 || step[1] != 0) {
+                deliver(current.move(step[0], step[1]));
+            }
+        }
     }
 
     /**
@@ -332,21 +500,245 @@ public final class MouseServer {
 
     /** Отказ активного слоя: пробуем hover, затем touch — и честно сообщаем режим. */
     private static void degrade() {
-        List<String> diagnostics = new ArrayList<String>();
-        Pointer next = openHover(diagnostics);
-        if (next == null) {
-            next = openTouch(diagnostics);
+        synchronized (deviceLock) {
+            List<String> diagnostics = new ArrayList<String>();
+            Pointer next = openHover(diagnostics);
+            if (next == null) {
+                next = openTouch(diagnostics);
+            }
+            if (next == null) {
+                notice("ERR pointer-lost: слоёв не осталось");
+                return;
+            }
+            closeQuietly();
+            // Новый слой — новая нулевая точка: дробный остаток от старого не тащим.
+            physics.reset();
+            pointer = next;
+            mode = next.name();
+            consecutiveFailures = 0;
+            reportedLoss = false;
+            notice("MODE " + mode);
         }
-        if (next == null) {
-            notice("ERR pointer-lost: слоёв не осталось");
-            return;
+    }
+
+    // -------------------------------------------------- параметры системы
+
+    /**
+     * Строка, которую печатает {@code InputReader::dumpConfiguration}:
+     * {@code PointerVelocityControlParameters: scale=1.000, lowThreshold=500.000, ...}.
+     */
+    private static final Pattern VELOCITY_PATTERN = Pattern.compile(
+            "PointerVelocityControlParameters:\\s*scale=([0-9.]+),\\s*lowThreshold=([0-9.]+),"
+                    + "\\s*highThreshold=([0-9.]+),\\s*acceleration=([0-9.]+)");
+
+    /** Логический (viewport курсора) размер дисплея из дампа {@code InputReader}. */
+    private static final Pattern LOGICAL_PATTERN =
+            Pattern.compile("logicalFrame=\\[(-?\\d+),\\s*(-?\\d+),\\s*(-?\\d+),\\s*(-?\\d+)\\]");
+
+    private static final Pattern POINTER_SPEED_PATTERN =
+            Pattern.compile("Pointer Speed:\\s*(-?\\d+)");
+
+    /** Откуда взяты параметры: `dumpsys`, `settings` или `default`. */
+    private static String pointerSource = "default";
+
+    /** `pointer_speed` из настроек ТВ (−7..+7); печатается в диагностике. */
+    private static int pointerSpeed;
+
+    /** Как часто перечитываем `pointer_speed`, мс. */
+    private static final long POINTER_WATCH_INTERVAL_MS = 10000L;
+
+    /**
+     * Читает системное ускорение указателя и логический размер экрана.
+     *
+     * Параметры {@code VelocityControl} известны точно только из {@code dumpsys input}
+     * (их печатает сам {@code InputReader}); OEM-прошивка могла поменять
+     * {@code acceleration}. Если дамп недоступен, берём {@code settings get system
+     * pointer_speed} и дефолты AOSP: {@code scale = 2^(pointer_speed/4)}, 500/3000/3.
+     * Откуда что взялось, видно в строке `INFO pointer_speed=... source=...`.
+     *
+     * Логический размер нужен потому, что {@code PointerController} клампит курсор в
+     * логическом viewport дисплея: при override-разрешении {@code wm size} может дать
+     * 3840, а курсор живёт в 1920 — и тогда «1.0 = экран» проходил бы два экрана.
+     */
+    private static void readSystemPointer(List<String> diagnostics) {
+        String dump = runCommand("dumpsys input");
+        boolean fromDump = false;
+        boolean speedKnown = false;
+        if (dump != null) {
+            Matcher velocity = VELOCITY_PATTERN.matcher(dump);
+            if (velocity.find()) {
+                physics.setParameters(
+                        parseFloat(velocity.group(1), 1f),
+                        parseFloat(velocity.group(2), 500f),
+                        parseFloat(velocity.group(3), 3000f),
+                        parseFloat(velocity.group(4), 3f));
+                fromDump = true;
+            }
+            Matcher speed = POINTER_SPEED_PATTERN.matcher(dump);
+            if (speed.find()) {
+                pointerSpeed = parseInt(speed.group(1), 0);
+                speedKnown = true;
+            }
+            Matcher logical = LOGICAL_PATTERN.matcher(dump);
+            if (logical.find()) {
+                int left = parseInt(logical.group(1), 0);
+                int top = parseInt(logical.group(2), 0);
+                int right = parseInt(logical.group(3), 0);
+                int bottom = parseInt(logical.group(4), 0);
+                if (right - left >= 320 && bottom - top >= 240) {
+                    screenWidth = right - left;
+                    screenHeight = bottom - top;
+                }
+            }
         }
-        closeQuietly();
-        pointer = next;
-        mode = next.name();
-        consecutiveFailures = 0;
-        reportedLoss = false;
-        notice("MODE " + mode);
+        if (fromDump && !speedKnown) {
+            // Дамп дал scale, но не дал Pointer Speed: восстанавливаем из scale
+            // (scale = 2^(N/4)), чтобы в диагностике не было «pointer_speed=0» при scale=3.364.
+            pointerSpeed = (int) Math.round(4.0 * (Math.log(physics.scale()) / Math.log(2.0)));
+        }
+
+        if (fromDump) {
+            pointerSource = "dumpsys";
+        } else {
+            Integer speed = readPointerSpeed();
+            if (speed != null) {
+                pointerSource = "settings";
+                pointerSpeed = speed;
+                physics.setParameters((float) Math.pow(2.0, speed / 4.0), 500f, 3000f, 3f);
+            } else {
+                pointerSource = "default";
+                physics.setParameters(1f, 500f, 3000f, 3f);
+            }
+        }
+
+        diagnostics.add("физика указателя: линейная — 1.0 полного прохода площадки = один экран;"
+                + " системное ускорение скомпенсировано (scale=" + fmt(physics.scale())
+                + ", accel=" + fmt(physics.accel()) + ", источник: " + pointerSource + ")");
+    }
+
+    /** `settings get system pointer_speed` → −7..+7 или null, если прочитать не вышло. */
+    private static Integer readPointerSpeed() {
+        String raw = runCommand("settings get system pointer_speed");
+        if (raw == null) {
+            return null;
+        }
+        String text = raw.trim();
+        if (text.isEmpty() || "null".equalsIgnoreCase(text)) {
+            // `null` — настройка не выставлена, это ровно AOSP-дефолт.
+            return 0;
+        }
+        try {
+            return Math.max(-7, Math.min(7, Integer.parseInt(text)));
+        } catch (NumberFormatException error) {
+            return null;
+        }
+    }
+
+    /**
+     * Следит, не покрутил ли пользователь ползунок скорости указателя в настройках ТВ.
+     *
+     * Читаем только `pointer_speed` (дешёвая команда), пороги и acceleration остаются
+     * из дампа: их на ходу не меняют. Раз в 10 с — этого достаточно, чтобы физика не
+     * «прыгала» посреди жеста, и незаметно по батарее.
+     */
+    private static void startPointerWatcher() {
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int seen = pointerSpeed;
+                while (pacing) {
+                    sleep(POINTER_WATCH_INTERVAL_MS);
+                    if (!pacing) {
+                        return;
+                    }
+                    Integer speed = readPointerSpeed();
+                    if (speed == null || speed == seen) {
+                        continue;
+                    }
+                    seen = speed;
+                    pointerSpeed = speed;
+                    // Меняется только scale: 2^(pointer_speed/4), как в JNI Android.
+                    physics.setParameters((float) Math.pow(2.0, speed / 4.0),
+                            physics.low(), physics.high(), physics.accel());
+                    notice("INFO " + physicsInfoLine());
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.setName("tvmouse-pointer-watch");
+        thread.start();
+    }
+
+    /** Строка `INFO pointer_speed=...` — по ней видно, с чем именно считает физика. */
+    private static String physicsInfoLine() {
+        return String.format(Locale.US,
+                "pointer_speed=%d scale=%.3f low=%.3f high=%.3f accel=%.3f source=%s",
+                pointerSpeed, physics.scale(), physics.low(), physics.high(), physics.accel(),
+                pointerSource);
+    }
+
+    private static String fmt(float value) {
+        return String.format(Locale.US, "%.3f", value);
+    }
+
+    /** Сколько ждём `dumpsys`/`settings`, мс: дольше — не стоим, а берём дефолты. */
+    private static final long COMMAND_TIMEOUT_MS = 2500L;
+
+    /**
+     * Короткая shell-команда: вывод или null, если запустить не удалось.
+     *
+     * Читает отдельный поток с таймаутом: если на прошивке `dumpsys input` подвиснет,
+     * инжектор всё равно напечатает `READY` и мышь поднимется с AOSP-дефолтами,
+     * вместо того чтобы молчать до таймаута handshake на телефоне.
+     */
+    private static String runCommand(String command) {
+        Process process = null;
+        final StringBuilder text = new StringBuilder();
+        try {
+            process = new ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start();
+            final Process target = process;
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    BufferedReader input = null;
+                    try {
+                        input = new BufferedReader(
+                                new InputStreamReader(target.getInputStream()), 8192);
+                        String line;
+                        while ((line = input.readLine()) != null) {
+                            synchronized (text) {
+                                text.append(line).append('\n');
+                                // dumpsys input на большом ТВ бывает объёмным: не копим бесконечно.
+                                if (text.length() > 4 * 1024 * 1024) {
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (input != null) {
+                            try {
+                                input.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            });
+            reader.setDaemon(true);
+            reader.setName("tvmouse-cmd-reader");
+            reader.start();
+            reader.join(COMMAND_TIMEOUT_MS);
+            synchronized (text) {
+                return text.toString();
+            }
+        } catch (Throwable error) {
+            return null;
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
+        }
     }
 
     // ------------------------------------------------------------------ uhid
@@ -466,6 +858,15 @@ public final class MouseServer {
             return "uhid";
         }
 
+        /**
+         * Отчёт о движении. В 8-битное поле дескриптора влезает 127, поэтому большая
+         * дельта режется на несколько отчётов подряд.
+         *
+         * При пейсере и {@code CAP = 120} это страховка, а не рабочий режим: несколько
+         * отчётов почти без паузы {@code VelocityTracker} видит как скачок скорости, и
+         * системное ускорение сработало бы непредсказуемо. Если разрез всё же случился —
+         * значит поток движения обошёл пейсер.
+         */
         @Override
         public boolean move(int dx, int dy) {
             if (!alive.get()) {
@@ -1253,12 +1654,14 @@ public final class MouseServer {
     }
 
     private static void closeQuietly() {
-        if (pointer != null) {
-            try {
-                pointer.close();
-            } catch (Throwable ignored) {
+        synchronized (deviceLock) {
+            if (pointer != null) {
+                try {
+                    pointer.close();
+                } catch (Throwable ignored) {
+                }
+                pointer = null;
             }
-            pointer = null;
         }
     }
 
@@ -1485,6 +1888,15 @@ public final class MouseServer {
     private static int parseInt(String text, int fallback) {
         try {
             return Integer.parseInt(text.trim());
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static float parseFloat(String text, float fallback) {
+        try {
+            float value = Float.parseFloat(text.trim());
+            return Float.isNaN(value) || Float.isInfinite(value) ? fallback : value;
         } catch (Throwable ignored) {
             return fallback;
         }
