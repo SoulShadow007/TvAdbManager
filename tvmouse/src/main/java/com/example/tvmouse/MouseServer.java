@@ -21,16 +21,9 @@ import java.lang.reflect.Method;
  *   Q       — выйти.
  * </pre>
  *
- * После каждого движения в stdout уходит строка {@code P x y} — по ней телефон
- * рисует курсор поверх трансляции экрана.
- *
- * Зачем отдельный процесс: {@code input tap} на каждое движение указателя — это
- * новый процесс на ТВ, десятки миллисекунд на событие, поэтому курсор дёргался.
- * Здесь события мыши инжектятся в InputManager из одного и того же процесса, и ТВ
- * двигает свой системный курсор так же, как от настоящей USB-мыши.
- *
- * События уходят с source=SOURCE_MOUSE и hover-действиями — именно по ним
- * Android и приложения понимают, что это мышь, и рисуют указатель.
+ * Указатель рисует сама система: события уходят как от настоящей USB-мыши, и
+ * Android на ТВ показывает свой курсор. Приложению не нужно ни знать, где он,
+ * ни рисовать его у себя — поэтому телефон не тратит батарею на трансляцию.
  */
 public final class MouseServer {
 
@@ -48,6 +41,7 @@ public final class MouseServer {
     private static float pointerY;
     private static long downTime;
     private static boolean pressed;
+    private static boolean hovering;
 
     private MouseServer() {
     }
@@ -66,7 +60,6 @@ public final class MouseServer {
 
         System.out.println("READY " + screenWidth + "x" + screenHeight);
         System.out.flush();
-        echo();
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in), 512);
         try {
@@ -131,9 +124,15 @@ public final class MouseServer {
             // Кнопка зажата — это перетаскивание, а не наведение.
             send(MotionEvent.ACTION_MOVE, BUTTON_PRIMARY, downTime, injectModeFast);
         } else {
+            // HOVER_ENTER нужен один раз на "вход" указателя в экран: именно по нему
+            // система заводит курсор. Без него на части прошивок стрелка не появляется,
+            // хотя координаты уже едут.
+            if (!hovering) {
+                hovering = true;
+                send(MotionEvent.ACTION_HOVER_ENTER, 0, 0L, injectModeWait);
+            }
             send(MotionEvent.ACTION_HOVER_MOVE, 0, 0L, injectModeFast);
         }
-        echo();
         return true;
     }
 
@@ -188,12 +187,6 @@ public final class MouseServer {
         setToolTypeIfPresent(event, TOOL_TYPE_MOUSE);
         inject(event, injectModeWait);
         return true;
-    }
-
-    /** Позиция указателя для курсора на телефоне: он должен стоять там же, где на ТВ. */
-    private static void echo() {
-        System.out.println("P " + (int) pointerX + " " + (int) pointerY);
-        System.out.flush();
     }
 
     private static void send(int action, int buttons, long eventDownTime, int mode) {

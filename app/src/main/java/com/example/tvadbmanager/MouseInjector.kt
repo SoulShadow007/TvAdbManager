@@ -16,15 +16,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Движения склеиваются по времени: за 8 мс набегает несколько событий тачпада,
  * и они уходят на ТВ одной командой — так нажатие не ждёт очереди из мелочи.
  *
- * Обратное направление тоже живое: ТВ отвечает строкой `P x y`, и по ней
- * телефон понимает, где на экране сейчас указатель, — курсор на трансляции
- * стоит ровно там же, где настоящий.
+ * Указатель рисует сам телевизор, поэтому приложению не нужно знать, где он:
+ * обратное направление канала просто вычитывается, чтобы stdin процесса на ТВ
+ * не заблокировался на полном буфере.
  */
 class MouseInjector(
     private val stream: AdbStream,
     val screenWidth: Int,
-    val screenHeight: Int,
-    private val onCursor: (x: Int, y: Int) -> Unit = { _, _ -> }
+    val screenHeight: Int
 ) : Closeable {
 
     private companion object {
@@ -107,23 +106,13 @@ class MouseInjector(
         Thread {
             runCatching {
                 while (!closed.get()) {
-                    val line = stream.source.readUtf8Line() ?: break
-                    parseCursor(line)
+                    stream.source.readUtf8Line() ?: break
                 }
             }
         }.apply {
             isDaemon = true
-            name = "tvmouse-cursor"
+            name = "tvmouse-drain"
         }.start()
-    }
-
-    private fun parseCursor(line: String) {
-        if (!line.startsWith("P ")) return
-        val parts = line.split(' ')
-        if (parts.size < 3) return
-        val x = parts[1].toIntOrNull() ?: return
-        val y = parts[2].toIntOrNull() ?: return
-        runCatching { onCursor(x, y) }
     }
 
     override fun close() {

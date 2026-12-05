@@ -1,9 +1,6 @@
 package com.example.tvadbmanager
 
-import android.graphics.SurfaceTexture
 import android.os.Bundle
-import android.view.Surface
-import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -127,7 +124,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -410,9 +406,9 @@ private fun ConnectionPanel(vm: TvAdbViewModel) {
 /**
  * Вкладка «Мышь».
  *
- * Сверху — живой экран ТВ с курсором, снизу — площадка тачпада. Экран здесь не
- * для красоты: когда смотришь на приставку через телефон, только по трансляции
- * видно, куда попал указатель и что вообще происходит на ТВ.
+ * Это тачпад, и только он: экран ТВ здесь не показывается, потому что указатель
+ * живёт на телевизоре. Стрелку рисует сам ТВ — приложение лишь возит её своими
+ * hover-событиями, поэтому телефон не тратит батарею на декодирование видео.
  */
 @Composable
 private fun MouseTab(vm: TvAdbViewModel) {
@@ -423,144 +419,31 @@ private fun MouseTab(vm: TvAdbViewModel) {
             .padding(horizontal = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ScreenPreview(
-            vm = vm,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f),
-            showCursor = true
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            MouseStatePill(vm)
+        }
+        MouseErrorNotice(vm)
+
         Touchpad(vm, Modifier.weight(1f))
         TouchpadFooter(vm, haptic)
     }
 }
 
 /**
- * Живой экран ТВ с курсором мыши поверх картинки.
+ * Компактная плашка: в каком состоянии инжектор мыши на ТВ.
  *
- * Курсор рисуем сами, а не ждём его из потока: экран приходит как видео, и
- * системного указателя ТВ в этом видео может не быть (приложения на Android TV
- * часто прячут его). Позиция берётся с ТВ — её присылает сам инжектор.
+ * Это единственная обратная связь от ТВ, которая есть у приложения: пока
+ * инжектор не поднялся, указатель на телевизоре не появится, и тачпад молчит.
  */
-@Composable
-private fun ScreenPreview(
-    vm: TvAdbViewModel,
-    modifier: Modifier = Modifier,
-    showCursor: Boolean
-) {
-    val ripple = remember { Animatable(0f) }
-    LaunchedEffect(vm.clickTick) {
-        if (vm.clickTick > 0) {
-            ripple.snapTo(1f)
-            ripple.animateTo(0f, tween(320))
-        }
-    }
-
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
-        contentAlignment = Alignment.Center
-    ) {
-        VideoLayer(vm)
-        if (vm.screenState == ScreenState.FALLBACK) {
-            vm.fallbackFrame?.let { frame ->
-                Image(
-                    bitmap = frame.asImageBitmap(),
-                    contentDescription = "Экран ТВ",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
-        if (vm.screenState != ScreenState.STREAMING && vm.screenState != ScreenState.FALLBACK) {
-            Text(
-                text = when {
-                    !vm.connected -> "Нет подключения"
-                    vm.screenState == ScreenState.STARTING -> "Запускаю поток…"
-                    vm.screenState == ScreenState.ERROR -> vm.screenMessage ?: "Поток не запустился"
-                    else -> "Трансляция выключена"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        if (showCursor && vm.screenState == ScreenState.STREAMING) {
-            CursorOverlay(vm, ripple.value)
-        }
-
-        MouseStatePill(
-            vm = vm,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(8.dp)
-        )
-
-        if (vm.connected && vm.screenState != ScreenState.STREAMING) {
-            IconButton(
-                onClick = vm::restartScreen,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(32.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = "Перезапустить трансляцию",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-    }
-}
-
-/** Стрелка-курсор и вспышка клика в точке указателя. */
-@Composable
-private fun CursorOverlay(vm: TvAdbViewModel, flash: Float) {
-    val x = vm.cursorX
-    val y = vm.cursorY
-    val arrow = Color.White
-    val outline = Color.Black
-    Canvas(Modifier.fillMaxSize()) {
-        val px = x * size.width
-        val py = y * size.height
-        val unit = 1.5.dp.toPx()
-
-        if (flash > 0.01f) {
-            drawCircle(
-                color = arrow.copy(alpha = 0.5f * flash),
-                radius = (10f + 26f * (1f - flash)) * unit,
-                center = Offset(px, py),
-                style = Stroke(width = 2f * unit)
-            )
-        }
-
-        // Классическая стрелка: она не теряется на светлом и на тёмном кадре
-        val path = Path().apply {
-            moveTo(px, py)
-            lineTo(px, py + 17f * unit)
-            lineTo(px + 4.6f * unit, py + 12.8f * unit)
-            lineTo(px + 7.4f * unit, py + 18.8f * unit)
-            lineTo(px + 10.4f * unit, py + 17.3f * unit)
-            lineTo(px + 7.6f * unit, py + 11.3f * unit)
-            lineTo(px + 13.2f * unit, py + 11.3f * unit)
-            close()
-        }
-        drawPath(path, color = outline.copy(alpha = 0.45f), style = Stroke(width = 3.4f * unit))
-        drawPath(path, color = arrow)
-        drawPath(path, color = outline, style = Stroke(width = 1.1f * unit))
-    }
-}
-
-/** Компактная плашка: как именно сейчас двигается указатель. */
 @Composable
 private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
     val accent = when (vm.mouseState) {
         MouseState.LIVE -> MaterialTheme.colorScheme.primary
         MouseState.STARTING -> MaterialTheme.colorScheme.secondary
-        MouseState.FALLBACK -> MaterialTheme.colorScheme.tertiary
+        MouseState.ERROR -> MaterialTheme.colorScheme.tertiary
         MouseState.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Row(
@@ -586,6 +469,22 @@ private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
             CircularProgressIndicator(modifier = Modifier.size(10.dp), strokeWidth = 1.5.dp)
         }
     }
+}
+
+/** Причина, по которой указатель не появился: без неё непонятно, что чинить. */
+@Composable
+private fun MouseErrorNotice(vm: TvAdbViewModel) {
+    val reason = vm.mouseStatus ?: return
+    if (vm.mouseState != MouseState.ERROR) return
+    Text(
+        text = reason,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.error,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp)
+    )
 }
 
 /**
@@ -673,7 +572,7 @@ private fun Touchpad(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
 
                     active = false
                     when {
-                        scrolling -> vm.touchpadScrollEnd()
+                        scrolling -> Unit
                         dragging -> vm.touchpadRelease()
                         movedPx <= slopPx -> {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -702,7 +601,7 @@ private fun Touchpad(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
                 modifier = Modifier.size(36.dp)
             )
             Text(
-                text = if (enabled) "Площадка: ведите палец — стрелка на экране" else "Подключитесь к ТВ",
+                text = if (enabled) "Ведите палец — стрелка поедет по экрану телевизора" else "Подключитесь к ТВ",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -791,102 +690,6 @@ private fun TouchpadFooter(vm: TvAdbViewModel, haptic: HapticFeedback) {
     }
 }
 
-/** TextureView выбран не случайно: в отличие от SurfaceView он не «прорезает» слой, поэтому поверх картинки можно рисовать. */
-@Composable
-private fun VideoLayer(vm: TvAdbViewModel) {
-    val context = LocalContext.current
-    val texture = remember { TextureView(context) }
-
-    DisposableEffect(texture) {
-        val listener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                vm.attachScreen(Surface(st), texture)
-            }
-
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
-
-            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                vm.detachScreen(texture)
-                return true
-            }
-
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-        }
-        texture.surfaceTextureListener = listener
-        // Если поверхность уже готова, сигнала от системы не будет — подключаемся сразу
-        texture.surfaceTexture?.let { vm.attachScreen(Surface(it), texture) }
-        onDispose {
-            texture.surfaceTextureListener = null
-            vm.detachScreen(texture)
-        }
-    }
-
-    AndroidView(factory = { texture }, modifier = Modifier.fillMaxSize())
-}
-
-/**
- * Трансляция экрана ТВ для вкладки «Фишки»: та же картинка, что и во вкладке
- * «Мышь», только квадратом в карточке и без курсора.
- */
-@Composable
-private fun LiveScreenCard(vm: TvAdbViewModel) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Экран ТВ",
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = when (vm.screenState) {
-                        ScreenState.STREAMING -> "${vm.videoWidth}×${vm.videoHeight}"
-                        ScreenState.STARTING -> "запуск…"
-                        ScreenState.FALLBACK -> "покадрово"
-                        ScreenState.ERROR -> "ошибка"
-                        ScreenState.IDLE -> "выключено"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            ScreenPreview(
-                vm = vm,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f),
-                showCursor = false
-            )
-            if (vm.screenState == ScreenState.ERROR || vm.screenState == ScreenState.FALLBACK) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = vm.screenMessage ?: "Поток экрана недоступен",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = vm::restartScreen, enabled = vm.connected) { Text("Повторить") }
-                }
-            }
-        }
-    }
-}
-
-// --------------------------------------------------------------------- пульт
-
 /**
  * Пульт. Каждая группа кнопок — отдельная карточка: так палец не промахивается
  * между «громче» и «питание», и видно, что к чему относится.
@@ -900,15 +703,6 @@ private fun RemoteTab(vm: TvAdbViewModel) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        // Экран сверху: по нему видно, куда попал фокус после нажатия
-        ScreenPreview(
-            vm = vm,
-            modifier = Modifier
-                .padding(start = 12.dp, end = 12.dp, top = 4.dp)
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f),
-            showCursor = false
-        )
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 20.dp),
@@ -1467,7 +1261,6 @@ private fun ToolsTab(vm: TvAdbViewModel) {
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item { LiveScreenCard(vm) }
         item { ScanCard(vm) }
         item { StatsCard(vm) }
         item { ScreenshotCard(vm) }

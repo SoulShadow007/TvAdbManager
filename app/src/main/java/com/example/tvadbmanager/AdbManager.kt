@@ -362,9 +362,7 @@ class AdbManager(private val context: Context) {
      *
      * Требует adbd с сервисом `exec:` (Android 7+) — на Google TV он есть.
      */
-    suspend fun startMouseInjector(
-        onCursor: (x: Int, y: Int) -> Unit = { _, _ -> }
-    ): Result<MouseInjector> = withContext(Dispatchers.IO) {
+    suspend fun startMouseInjector(): Result<MouseInjector> = withContext(Dispatchers.IO) {
         runCatching {
             val client = dadb ?: throw IllegalStateException(NO_CONNECTION)
 
@@ -394,14 +392,10 @@ class AdbManager(private val context: Context) {
                         ?: "Инжектор мыши не ответил за $MOUSE_START_TIMEOUT_MS мс"
                 )
             }
-            // Дальше stdout читает сам инжектор: по нему приходит позиция курсора
-            MouseInjector(stream, screenWidth, screenHeight, onCursor)
+            // Дальше stdout не разбираем: он нужен только чтобы канал не забился
+            MouseInjector(stream, screenWidth, screenHeight)
         }
     }
-
-    /** Запасной путь без инжектора: hover-событие настоящей мыши через `input`. Медленно, но работает. */
-    suspend fun sendMouseHover(x: Int, y: Int): Result<Unit> =
-        runShellCommand("input mouse motionevent MOVE $x $y")
 
     /** Читает строку с таймаутом: зависший exec-поток иначе держит подключение вечно. */
     private fun readLineWithTimeout(stream: AdbStream, timeoutMs: Long): String? {
