@@ -201,10 +201,6 @@ class AdbManager(private val context: Context) {
         normalizedX: Float, normalizedY: Float, durationMs: Int = 800
     ): Result<Unit>
 
-    // Живой экран
-    suspend fun openScreenSession(service: String): Result<ScreenSession>
-    suspend fun grabFrame(): Result<Bitmap>
-
     // Приложения
     suspend fun listPackages(includeSystem: Boolean): Result<List<AppEntry>>
     suspend fun launchApp(packageName: String): Result<Unit>
@@ -221,7 +217,6 @@ class AdbManager(private val context: Context) {
     suspend fun pushFile(uri: Uri, remoteDir: String = "/sdcard/Download"): Result<String> // проверять SyncResult
 
     // Инструменты
-    suspend fun takeScreenshot(): Result<Bitmap>
     suspend fun getDeviceStats(): DeviceStats
     fun localSubnetPrefix(): String
     suspend fun scanNetwork(
@@ -253,8 +248,6 @@ class AdbManager(private val context: Context) {
 - `sendTextViaIme`: `am broadcast -a ADB_INPUT_TEXT --es msg "<base64>"` (ADBKeyboard
   принимает `ADB_INPUT_B64`); если IME нет — Failure с просьбой установить.
 - `sendTap`/`sendSwipe`: координаты нормализованы 0..1, умножаются на `screenWidth/Height`.
-- `takeScreenshot`: `screencap -p /data/local/tmp/tv_screen.png` → `pull` (проверить `SyncResult`)
-  → `BitmapFactory.decodeFile` → удалить оба временных файла в `finally`.
 - `getDeviceStats`: температуру брать не из `thermal_zone0` наугад, а перебрать
   `/sys/class/thermal/thermal_zone*/type` и выбрать зону, чей `type` содержит
   `cpu`/`soc`/`big`/`cluster`; fallback — первая читаемая зона. ОЗУ — `/proc/meminfo`
@@ -288,7 +281,8 @@ class AdbManager(private val context: Context) {
    указателя, дальше `ACTION_HOVER_MOVE`, поэтому курсор рисует сам ТВ. `MouseInjector`
    склеивает движения по 8 мс: на ТВ уходят пачки, а не каждое дрожание пальца.
 
-Трансляции экрана в приложении нет: указатель живёт на телевизоре, а не на телефоне.
+Трансляции экрана в приложении нет, снимков экрана ТВ приложение тоже не делает:
+указатель живёт на телевизоре, а не на телефоне.
 Если инжектор не поднялся, `MouseState.ERROR` и причина в строке состояния вкладки —
 тапать вслепую приложение не станет.
 
@@ -300,7 +294,7 @@ class AdbManager(private val context: Context) {
 - State в ViewModel через `mutableStateOf` / `mutableStateListOf` (без Flow-обвязки, чтобы не усложнять).
 - Обязательно:
   1. индикатор загрузки (`LinearProgressIndicator` / `CircularProgressIndicator`) на всех
-     долгих операциях: connect, install, scan, screenshot, список пакетов, reboot;
+     долгих операциях: connect, install, scan, список пакетов, reboot;
   2. текст ошибки из `Result.failure(...)` — не «Ошибка», а `exceptionOrNull()?.message`;
   3. кнопка «Отключиться» + авто-заполнение последнего IP;
   4. у пакета — кнопки: запустить, заморозить/разморозить (по флагу `disabled`), удалить;
@@ -309,15 +303,13 @@ class AdbManager(private val context: Context) {
      (чувствительность настраивается), тап — клик, задержка + движение — перетаскивание,
      два пальца — прокрутка. Указатель живёт на самом ТВ: приложение шлёт настоящие события
      мыши, и Android TV рисует свой системный курсор. Своего экрана приложение не показывает
-     и курсор у себя не рисует — трансляция экрана ТВ из приложения удалена;
+     и курсор у себя не рисует — ни трансляции, ни снимков экрана ТВ из приложения нет;
   7. терминал — история как `SnapshotStateList<LogLine>` + `LazyColumn` (не одна строка
      с конкатенацией), кнопка «Очистить», копирование вывода;
-  8. интерактивный скриншот — обновлять по кнопке/после паузы, а не на каждый тап;
-     рисовать маркер в точке нажатия сразу (оптимистично);
-  9. `FlowRow` (`androidx.compose.foundation.layout.FlowRow`, нужен
+  8. `FlowRow` (`androidx.compose.foundation.layout.FlowRow`, нужен
      `@OptIn(ExperimentalLayoutApi::class)`) для групп кнопок — чтобы не переполнялись;
-  10. хаптик на кнопках пульта (`LocalHapticFeedback`), пустое состояние у списка пакетов,
-      `LazyColumn` c `key = { it.packageName }`.
+  9. хаптик на кнопках пульта (`LocalHapticFeedback`), пустое состояние у списка пакетов,
+     `LazyColumn` c `key = { it.packageName }`.
 - Все строки интерфейса — по-русски, как в базе. Тёмная тема сохраняется.
 - Нельзя добавлять навигацию, библиотеки, разрешения.
 

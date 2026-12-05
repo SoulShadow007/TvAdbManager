@@ -1,8 +1,6 @@
 package com.example.tvadbmanager
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -64,24 +62,9 @@ data class AppEntry(
     val disabled: Boolean
 )
 
-/**
- * Одноразовое соединение под видеопоток.
- * Закрываем и поток, и клиент: иначе на ТВ копятся висящие ADB-сессии.
- */
-class ScreenSession(
-    private val client: Dadb,
-    val stream: AdbStream
-) : AutoCloseable {
-    override fun close() {
-        runCatching { stream.close() }
-        runCatching { client.close() }
-    }
-}
-
 private const val NO_CONNECTION = "Нет подключения к ТВ"
 private const val ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
 private const val ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
-private const val REMOTE_SCREENSHOT = "/data/local/tmp/tv_screen.png"
 
 // Инжектор мыши: dex везём в assets, по подключению кладём на ТВ и запускаем.
 private const val MOUSE_DEX_ASSET = "tvmouse.dex"
@@ -309,45 +292,6 @@ class AdbManager(private val context: Context) {
     }
 
     // ---------- Живой экран ----------
-
-    /**
-     * Отдельное соединение под видеопоток.
-     *
-     * Почему не общее: поток H.264 идёт непрерывно и занимает очередь пакетов ADB.
-     * Пока видео течёт по тому же сокету, что и команды, нажатия встают в очередь за кадрами.
-     * Разные соединения развязывают их — команды пульта проходят независимо от картины.
-     */
-    suspend fun openScreenSession(service: String): Result<ScreenSession> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val host = lastHost ?: throw IllegalStateException(NO_CONNECTION)
-                val client = Dadb.create(
-                    host = host,
-                    port = lastPort,
-                    keyPair = getOrCreateKeyPair(),
-                    connectTimeout = 5000
-                )
-                try {
-                    ScreenSession(client, client.open(service))
-                } catch (t: Throwable) {
-                    runCatching { client.close() }
-                    throw t
-                }
-            }
-        }
-
-    /** Один PNG-кадр экрана целиком в память, без временных файлов на устройстве. */
-    suspend fun grabFrame(): Result<Bitmap> = withContext(Dispatchers.IO) {
-        runCatching {
-            val client = dadb ?: throw IllegalStateException(NO_CONNECTION)
-            val bytes = client.open("exec:screencap -p").use { stream ->
-                stream.source.readByteArray()
-            }
-            if (bytes.size < 8) throw IllegalStateException("Пустой кадр экрана")
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IllegalStateException("Кадр экрана не декодируется (${bytes.size} байт)")
-        }
-    }
 
     // ---------- Мышь ----------
 
@@ -671,32 +615,6 @@ class AdbManager(private val context: Context) {
         }
 
     // ---------- Инструменты ----------
-
-    suspend fun takeScreenshot(): Result<Bitmap> = withContext(Dispatchers.IO) {
-        runCatching {
-            val client = requireClient()
-            val localFile = File(context.cacheDir, "tv_screen_${System.currentTimeMillis()}.png")
-            try {
-                val capture = client.shell("screencap -p $REMOTE_SCREENSHOT")
-                if (capture.exitCode != 0) {
-                    throw IllegalStateException(capture.allOutput.trim().ifBlank { "screencap не выполнен" })
-                }
-
-                when (val result = client.pull(localFile, REMOTE_SCREENSHOT)) {
-                    is SyncResult.Success -> Unit
-                    is SyncResult.Failure -> throw IllegalStateException(
-                        "Не удалось забрать скриншот: ${result.reason.ifBlank { "причина неизвестна" }}"
-                    )
-                }
-
-                BitmapFactory.decodeFile(localFile.absolutePath)
-                    ?: throw IllegalStateException("Скриншот не удалось декодировать")
-            } finally {
-                localFile.delete()
-                runCatching { client.shell("rm -f $REMOTE_SCREENSHOT") }
-            }
-        }
-    }
 
     suspend fun getDeviceStats(): DeviceStats = withContext(Dispatchers.IO) {
         val model = shell("getprop ro.product.model").output.trim().ifEmpty { "Неизвестно" }

@@ -2,7 +2,6 @@ package com.example.tvadbmanager
 
 import android.app.Application
 import android.content.Context
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -184,9 +183,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         packages.clear()
         adbKeyboardAvailable = false
         imeChecked = false
-        screenshot = null
-        markerX = null
-        markerY = null
         stats = null
     }
 
@@ -662,18 +658,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
     var statsBusy by mutableStateOf(false)
         private set
 
-    var screenshot by mutableStateOf<Bitmap?>(null)
-        private set
-
-    var screenshotBusy by mutableStateOf(false)
-        private set
-
-    var markerX by mutableStateOf<Float?>(null)
-        private set
-
-    var markerY by mutableStateOf<Float?>(null)
-        private set
-
     var toolsStatus by mutableStateOf<String?>(null)
         private set
 
@@ -734,35 +718,6 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 statsBusy = false
             }
-        }
-    }
-
-    fun takeScreenshot() {
-        if (!requireConnection()) return
-        viewModelScope.launch {
-            screenshotBusy = true
-            adb.takeScreenshot().fold(
-                onSuccess = { bitmap ->
-                    screenshot = bitmap
-                    markerX = null
-                    markerY = null
-                    toolsStatus = "Скриншот обновлён"
-                },
-                onFailure = { reportError(it) }
-            )
-            screenshotBusy = false
-        }
-    }
-
-    /** Тап по скриншоту: маркер рисуем сразу (оптимистично), сам скриншот — только по кнопке. */
-    fun tapOnScreenshot(normalizedX: Float, normalizedY: Float) {
-        val x = normalizedX.coerceIn(0f, 1f)
-        val y = normalizedY.coerceIn(0f, 1f)
-        markerX = x
-        markerY = y
-        if (!requireConnection()) return
-        viewModelScope.launch {
-            adb.sendTap(x, y).onFailure { reportError(it) }
         }
     }
 

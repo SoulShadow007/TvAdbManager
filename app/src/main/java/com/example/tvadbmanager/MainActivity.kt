@@ -7,13 +7,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +20,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,7 +44,6 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
@@ -106,14 +101,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1263,7 +1254,6 @@ private fun ToolsTab(vm: TvAdbViewModel) {
     ) {
         item { ScanCard(vm) }
         item { StatsCard(vm) }
-        item { ScreenshotCard(vm) }
         item { PowerCard(vm) }
         item {
             Card(Modifier.fillMaxWidth()) {
@@ -1468,93 +1458,6 @@ private fun StatsCard(vm: TvAdbViewModel) {
                 Text("Температура: ${stats.tempCelsius}", style = MaterialTheme.typography.bodySmall)
                 Text("ОЗУ: ${stats.ramInfo}", style = MaterialTheme.typography.bodySmall)
                 Text("Память /data: ${stats.storageInfo}", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScreenshotCard(vm: TvAdbViewModel) {
-    val bitmap = vm.screenshot
-    val markerX = vm.markerX
-    val markerY = vm.markerY
-    val markerColor = MaterialTheme.colorScheme.primary
-
-    Card(Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Экран ТВ",
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(onClick = vm::takeScreenshot, enabled = !vm.screenshotBusy && vm.connected) {
-                    if (vm.screenshotBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (bitmap == null) "Снять" else "Обновить")
-                }
-            }
-            if (vm.screenshotBusy) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            if (bitmap == null) {
-                Text(
-                    text = "Тап по картинке — клик на ТВ. Скриншот сам не обновляется: " +
-                        "жмите «Снять»/«Обновить», чтобы не гонять 1–3 секунды на каждый тап.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                val ratio = if (bitmap.height > 0) {
-                    bitmap.width.toFloat() / bitmap.height.toFloat()
-                } else {
-                    16f / 9f
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(ratio)
-                        .border(1.dp, markerColor, RoundedCornerShape(8.dp))
-                        .pointerInput(bitmap) {
-                            detectTapGestures { offset ->
-                                vm.tapOnScreenshot(
-                                    (offset.x / size.width).coerceIn(0f, 1f),
-                                    (offset.y / size.height).coerceIn(0f, 1f)
-                                )
-                            }
-                        }
-                ) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Экран ТВ",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (markerX != null && markerY != null) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            drawCircle(
-                                color = markerColor,
-                                radius = 9.dp.toPx(),
-                                center = Offset(markerX * size.width, markerY * size.height),
-                                style = Stroke(width = 2.dp.toPx())
-                            )
-                        }
-                    }
-                }
-                if (markerX != null && markerY != null) {
-                    Text(
-                        text = "Последний тап: ${(markerX * 100).toInt()}% / ${(markerY * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }
