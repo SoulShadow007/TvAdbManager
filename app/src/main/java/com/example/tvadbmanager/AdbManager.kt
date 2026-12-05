@@ -4,8 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import dadb.AdbConnectException
+import dadb.AdbConnectionClosedException
 import dadb.AdbKeyPair
 import dadb.AdbStream
+import dadb.AdbTimeoutException
 import dadb.Dadb
 import dadb.InstallResult
 import dadb.SyncResult
@@ -15,9 +18,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -82,6 +87,21 @@ private const val SCAN_TIMEOUT_MS = 250
 private const val SCAN_PARALLELISM = 48
 private const val SCAN_TOTAL_HOSTS = 254
 
+private const val RECONNECT_TIMEOUT_MS = 4000
+
+/** Что показываем, когда сокет умер и поднять его не удалось. */
+private const val LINK_LOST_MESSAGE =
+    "Связь с ТВ потеряна — проверьте, что он включён и в той же сети"
+
+/**
+ * Сколько ждём ответ на «жив ли сокет».
+ *
+ * dadb держит у себя writeTimeout 10 секунд: если Wi-Fi у телефона отвалился без
+ * RST, запись в мёртвый сокет висит именно столько. Для проверки связи это
+ * слишком долго — свою проверку ограничиваем и сокет закрываем сами.
+ */
+private const val HEARTBEAT_TIMEOUT_MS = 2500L
+
 // Символы, которые съел бы shell на устройстве, если их не экранировать в `input text`.
 private val INPUT_TEXT_SPECIALS: Set<Char> = "\\\"\$`'();&|<>*?[]{}#~".toSet()
 private val WHITESPACE = Regex("\\s+")
@@ -91,7 +111,8 @@ class AdbManager(private val context: Context) {
     @Volatile
     private var dadb: Dadb? = null
 
-    // Нужны, чтобы открыть отдельное соединение под видеопоток.
+    // Адрес последнего удачного подключения: по нему поднимаем связь заново,
+    // когда сокет умер, — иначе пользователю пришлось бы вводить IP повторно.
     @Volatile
     private var lastHost: String? = null
 
@@ -105,6 +126,26 @@ class AdbManager(private val context: Context) {
     // обновляется в connect() и listPackages().
     @Volatile
     private var adbKeyboardPresent: Boolean = false
+
+    /**
+     * Связь с ТВ умерла на уровне сокета.
+     *
+     * dadb сообщает об этом одной ошибкой «Connection lost while writing to device»
+     * и после неё не работает уже ничего: ни пульт, ни мышь. Поэтому мёртвый сокет
+     * закрывается здесь же, а экран получает право показать «переподключаюсь».
+     */
+    var onLinkLost: ((String) -> Unit)? = null
+
+    /** Связь восстановлена: инжектор мыши жил на старом сокете и его надо поднять заново. */
+    var onLinkRestored: (() -> Unit)? = null
+
+    private val reconnectLock = Mutex()
+
+    @Volatile
+    private var reconnecting: Boolean = false
+
+    /** Идёт восстановление связи — UI не должен в этот момент перезапускать мышь сам. */
+    val isReconnecting: Boolean get() = reconnecting
 
     var screenWidth: Int = 1920
         private set
@@ -121,53 +162,65 @@ class AdbManager(private val context: Context) {
             runCatching {
                 val address = host.trim()
                 if (address.isEmpty()) throw IllegalArgumentException("Пустой адрес ТВ")
-                // connectTimeout = 0 у DADB означает бесконечное ожидание TCP
-                val connectTimeout = if (timeoutMs > 0) timeoutMs else 5000
-
                 disconnect()
-                // Разрешение предыдущего ТВ не должно «переехать» на новое,
-                // иначе тапы уйдут в неверные пиксели
-                screenWidth = 1920
-                screenHeight = 1080
-
-                val client = Dadb.create(
-                    host = address,
-                    port = port,
-                    keyPair = getOrCreateKeyPair(),
-                    connectTimeout = connectTimeout
-                )
-
-                // Пропсы читаем сразу: если ключ не принят, рабочим соединение не считаем
-                val (model, manufacturer, androidVersion) = try {
-                    Triple(
-                        client.shell("getprop ro.product.model").output.trim(),
-                        client.shell("getprop ro.product.manufacturer").output.trim(),
-                        client.shell("getprop ro.build.version.release").output.trim()
-                    )
-                } catch (t: Throwable) {
-                    runCatching { client.close() }
-                    throw t
-                }
-
-                dadb = client
-                lastHost = address
-                lastPort = port
-                fetchScreenResolution()
-                refreshAdbKeyboardState()
-
-                DeviceInfo(
-                    host = address,
-                    port = port,
-                    model = model.ifEmpty { "Неизвестно" },
-                    manufacturer = manufacturer.ifEmpty { "Неизвестно" },
-                    androidVersion = androidVersion.ifEmpty { "?" }
-                )
+                openConnection(address, port, timeoutMs)
             }
         }
+
+    /**
+     * Открывает соединение и заполняет справочные поля.
+     *
+     * Один путь и для первого подключения, и для восстановления связи: иначе
+     * после переподключения мышь работала бы в разрешении предыдущего экрана.
+     */
+    private suspend fun openConnection(address: String, port: Int, timeoutMs: Int): DeviceInfo {
+        // connectTimeout = 0 у DADB означает бесконечное ожидание TCP
+        val connectTimeout = if (timeoutMs > 0) timeoutMs else 5000
+
+        lastHost = address
+        lastPort = port
+        // Разрешение предыдущего ТВ не должно «переехать» на новое,
+        // иначе тапы уйдут в неверные пиксели
+        screenWidth = 1920
+        screenHeight = 1080
+
+        val client = Dadb.create(
+            host = address,
+            port = port,
+            keyPair = getOrCreateKeyPair(),
+            connectTimeout = connectTimeout
+        )
+
+        // Пропсы читаем сразу: если ключ не принят, рабочим соединение не считаем
+        val (model, manufacturer, androidVersion) = try {
+            Triple(
+                client.shell("getprop ro.product.model").output.trim(),
+                client.shell("getprop ro.product.manufacturer").output.trim(),
+                client.shell("getprop ro.build.version.release").output.trim()
+            )
+        } catch (t: Throwable) {
+            runCatching { client.close() }
+            throw t
+        }
+
+        dadb = client
+        fetchScreenResolution()
+        refreshAdbKeyboardState()
+
+        return DeviceInfo(
+            host = address,
+            port = port,
+            model = model.ifEmpty { "Неизвестно" },
+            manufacturer = manufacturer.ifEmpty { "Неизвестно" },
+            androidVersion = androidVersion.ifEmpty { "?" }
+        )
+    }
 
     fun disconnect() {
         val client = dadb
         dadb = null
+        // Пользователь отключился сам: автопереподключение не должно поднимать сокет за его спиной
+        lastHost = null
         // close() драйвера бросает IOException — глушим, наружу ничего не отдаём
         runCatching { client?.close() }
     }
@@ -176,20 +229,104 @@ class AdbManager(private val context: Context) {
         disconnect()
     }
 
+    /** Ошибка на уровне сокета: такое соединение уже не оживить, нужно новое. */
+    private fun isLinkFailure(t: Throwable): Boolean =
+        t is AdbConnectionClosedException || t is AdbTimeoutException || t is AdbConnectException
+
+    /**
+     * Помечает соединение мёртвым и сообщает об этом экрану.
+     *
+     * Сокет закрываем обязательно: висящая запись иначе держит поток до десяти
+     * секунд, и следующее нажатие на пульт тоже будет ждать.
+     */
+    private fun invalidate(reason: Throwable?) {
+        val client = dadb
+        dadb = null
+        runCatching { client?.close() }
+        if (client != null || reason != null) {
+            val text = reason?.message?.trim().orEmpty()
+            onLinkLost?.invoke(text.ifEmpty { "Связь с ТВ потеряна" })
+        }
+    }
+
+    /**
+     * Поднимает соединение заново по последнему адресу.
+     *
+     * Переподключается только одна корутина; остальные получают false и пробуют
+     * операцию ещё раз уже на готовом сокете, поэтому шторм ошибок не плодит сокеты.
+     */
+    suspend fun reconnect(): Boolean = withContext(Dispatchers.IO) {
+        val address = lastHost ?: return@withContext false
+        if (!reconnectLock.tryLock()) return@withContext false
+        try {
+            if (dadb != null) return@withContext true
+            reconnecting = true
+            val port = lastPort
+            val opened = runCatching { openConnection(address, port, RECONNECT_TIMEOUT_MS) }.isSuccess
+            if (opened && dadb != null) {
+                onLinkRestored?.invoke()
+                true
+            } else {
+                false
+            }
+        } finally {
+            reconnecting = false
+            reconnectLock.unlock()
+        }
+    }
+
     // ---------- Shell ----------
 
     suspend fun shell(command: String): ShellResult = withContext(Dispatchers.IO) {
-        val client = dadb ?: return@withContext ShellResult(-1, "", NO_CONNECTION)
-        runCatching {
-            val response = client.shell(command)
-            ShellResult(
-                exitCode = response.exitCode,
-                stdout = response.output,
-                stderr = response.errorOutput
-            )
-        }.getOrElse { t ->
-            ShellResult(exitCode = -1, stdout = "", stderr = t.message ?: "Команда не выполнена")
+        var attempt = shellOnce(command)
+        if (attempt.linkFailure != null) {
+            // Соединения нет и не было (пользователь сам отключился) — поднимать нечего
+            if (lastHost == null) return@withContext attempt.result
+            // Сокет мёртв: переподключаемся и один раз повторяем команду, чтобы
+            // обрыв связи не превращался в «не работает до перезапуска приложения»
+            invalidate(attempt.linkFailure)
+            attempt = if (reconnect()) {
+                shellOnce(command)
+            } else {
+                // Английский текст dadb ничего не объясняет пользователю
+                ShellAttempt(ShellResult(-1, "", LINK_LOST_MESSAGE), null)
+            }
         }
+        attempt.result
+    }
+
+    private data class ShellAttempt(val result: ShellResult, val linkFailure: Throwable?)
+
+    /** Один вызов shell без самолечения: по нему видно, жив ли сокет. */
+    private fun shellOnce(command: String): ShellAttempt {
+        val client = dadb
+            ?: return ShellAttempt(
+                ShellResult(-1, "", NO_CONNECTION),
+                AdbConnectionClosedException(NO_CONNECTION)
+            )
+        return try {
+            val response = client.shell(command)
+            ShellAttempt(
+                ShellResult(response.exitCode, response.output, response.errorOutput),
+                null
+            )
+        } catch (t: Throwable) {
+            ShellAttempt(
+                ShellResult(-1, "", t.message ?: "Команда не выполнена"),
+                t.takeIf { isLinkFailure(it) }
+            )
+        }
+    }
+
+    /**
+     * Жива ли связь. На мёртвом Wi-Fi запись в сокет висит до таймаута dadb,
+     * поэтому проверка ограничена своим таймаутом, а зависший сокет закрывается.
+     */
+    suspend fun heartbeat(): Boolean = withContext(Dispatchers.IO) {
+        val alive = withTimeoutOrNull(HEARTBEAT_TIMEOUT_MS) { shell("echo 1").ok }
+        if (alive != null) return@withContext alive
+        invalidate(null)
+        reconnect()
     }
 
     private suspend fun runShellCommand(command: String): Result<Unit> {
@@ -219,7 +356,7 @@ class AdbManager(private val context: Context) {
     }
 
     suspend fun sendTextViaIme(text: String): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!isConnected) return@withContext Result.failure<Unit>(IllegalStateException(NO_CONNECTION))
+        if (!ensureConnected()) return@withContext Result.failure<Unit>(IllegalStateException(NO_CONNECTION))
         if (text.isEmpty()) return@withContext Result.success(Unit)
 
         // Флаг уже подтянут в connect()/listPackages(); если IME поставили только что — перепроверим
@@ -291,8 +428,6 @@ class AdbManager(private val context: Context) {
         return runShellCommand("input swipe $startX $startY $endX $endY $duration")
     }
 
-    // ---------- Живой экран ----------
-
     // ---------- Мышь ----------
 
     /**
@@ -306,49 +441,102 @@ class AdbManager(private val context: Context) {
      *
      * Требует adbd с сервисом `exec:` (Android 7+) — на Google TV он есть.
      */
-    suspend fun startMouseInjector(): Result<MouseInjector> = withContext(Dispatchers.IO) {
+    suspend fun startMouseInjector(
+        onDead: (String) -> Unit = {},
+        onNotice: (String) -> Unit = {}
+    ): Result<MouseInjector> = withContext(Dispatchers.IO) {
         runCatching {
-            val client = dadb ?: throw IllegalStateException(NO_CONNECTION)
-
-            // dex крошечный, поэтому обновляем его при каждом подключении:
-            // после обновления приложения на ТВ не остаётся старая версия.
-            val dexFile = File(context.cacheDir, MOUSE_DEX_ASSET)
-            context.assets.open(MOUSE_DEX_ASSET).use { asset ->
-                dexFile.outputStream().use { output -> asset.copyTo(output) }
+            try {
+                startInjectorOnce(onDead, onNotice)
+            } catch (t: Throwable) {
+                // Первый же push после обрыва падает с «connection lost»: поднимаем
+                // инжектор уже на свежем сокете, а не оставляем мышь мёртвой
+                if (!isLinkFailure(t)) throw t
+                invalidate(t)
+                if (!reconnect()) throw IllegalStateException(LINK_LOST_MESSAGE, t)
+                startInjectorOnce(onDead, onNotice)
             }
-            client.push(dexFile, REMOTE_MOUSE_DEX, PUSH_MODE, System.currentTimeMillis())
-
-            // Скрипт вместо длинной команды: в `exec:` кавычки пришлось бы
-            // экранировать дважды, а так ADB видит ровно "sh /data/local/tmp/tvmouse.sh".
-            val scriptFile = File(context.cacheDir, "tvmouse.sh")
-            scriptFile.writeText(
-                "CLASSPATH=$REMOTE_MOUSE_DEX exec app_process /system/bin " +
-                    "com.example.tvmouse.MouseServer $screenWidth $screenHeight\n"
-            )
-            client.push(scriptFile, REMOTE_MOUSE_SCRIPT, PUSH_MODE, System.currentTimeMillis())
-
-            val stream = client.open("exec:sh $REMOTE_MOUSE_SCRIPT")
-            val ready = readLineWithTimeout(stream, MOUSE_START_TIMEOUT_MS)
-            if (ready == null || !ready.startsWith(MOUSE_READY_PREFIX)) {
-                runCatching { stream.close() }
-                throw IllegalStateException(
-                    ready?.let { "Инжектор мыши на ТВ не запустился: $it" }
-                        ?: "Инжектор мыши не ответил за $MOUSE_START_TIMEOUT_MS мс"
-                )
-            }
-            // Дальше stdout не разбираем: он нужен только чтобы канал не забился
-            MouseInjector(stream, screenWidth, screenHeight)
         }
     }
 
-    /** Читает строку с таймаутом: зависший exec-поток иначе держит подключение вечно. */
-    private fun readLineWithTimeout(stream: AdbStream, timeoutMs: Long): String? {
-        var line: String? = null
+    private suspend fun startInjectorOnce(
+        onDead: (String) -> Unit,
+        onNotice: (String) -> Unit
+    ): MouseInjector {
+        val client = dadb ?: throw AdbConnectionClosedException(NO_CONNECTION)
+
+        // dex крошечный, поэтому обновляем его при каждом подключении:
+        // после обновления приложения на ТВ не остаётся старая версия.
+        val dexFile = File(context.cacheDir, MOUSE_DEX_ASSET)
+        context.assets.open(MOUSE_DEX_ASSET).use { asset ->
+            dexFile.outputStream().use { output -> asset.copyTo(output) }
+        }
+        pushOrThrow(client, dexFile, REMOTE_MOUSE_DEX)
+
+        // Скрипт вместо длинной команды: в `exec:` кавычки пришлось бы
+        // экранировать дважды, а так ADB видит ровно "sh /data/local/tmp/tvmouse.sh".
+        val scriptFile = File(context.cacheDir, "tvmouse.sh")
+        scriptFile.writeText(
+            "CLASSPATH=$REMOTE_MOUSE_DEX exec app_process /system/bin " +
+                "com.example.tvmouse.MouseServer $screenWidth $screenHeight\n"
+        )
+        pushOrThrow(client, scriptFile, REMOTE_MOUSE_SCRIPT)
+
+        val stream = client.open("exec:sh $REMOTE_MOUSE_SCRIPT")
+        try {
+            awaitInjectorReady(stream, MOUSE_START_TIMEOUT_MS)
+        } catch (t: Throwable) {
+            runCatching { stream.close() }
+            throw t
+        }
+        return MouseInjector(stream, screenWidth, screenHeight, onDead, onNotice)
+    }
+
+    /** push без проверки результата оставлял бы на ТВ обрезанный dex и «непонятный» отказ. */
+    private fun pushOrThrow(client: Dadb, file: File, remotePath: String) {
+        when (val result = client.push(file, remotePath, PUSH_MODE, System.currentTimeMillis())) {
+            is SyncResult.Success -> Unit
+            is SyncResult.Failure -> throw IllegalStateException(
+                "Не удалось положить $remotePath на ТВ: " +
+                    result.reason.ifBlank { "причина неизвестна" }
+            )
+        }
+    }
+
+    /**
+     * Ждёт строку `READY` от инжектора и возвращает её.
+     *
+     * Вывод `app_process` редко бывает чистым: линкер и сам runtime печатают
+     * предупреждения до нашей строки. Раньше любая такая строка считалась
+     * отказом инжектора — теперь посторонние строки пропускаем, а последнюю
+     * непустую оставляем для сообщения об ошибке.
+     *
+     * Зависший exec-поток без таймаута держал бы подключение вечно.
+     */
+    private fun awaitInjectorReady(stream: AdbStream, timeoutMs: Long): String {
+        var ready: String? = null
+        var failure: String? = null
+        var lastLine: String? = null
         val latch = CountDownLatch(1)
         Thread {
             try {
-                line = stream.source.readUtf8Line()
+                while (true) {
+                    val line = stream.source.readUtf8Line() ?: break
+                    val text = line.trim()
+                    if (text.isEmpty()) continue
+                    if (text.startsWith(MOUSE_READY_PREFIX)) {
+                        ready = text
+                        break
+                    }
+                    lastLine = text
+                    // FATAL — окончательный отказ, ждать остаток таймаута незачем
+                    if (text.contains("FATAL", ignoreCase = true)) {
+                        failure = text
+                        break
+                    }
+                }
             } catch (_: Throwable) {
+                // Закрытый поток — это тоже отказ, причина уже в lastLine
             } finally {
                 latch.countDown()
             }
@@ -356,7 +544,15 @@ class AdbManager(private val context: Context) {
             isDaemon = true
             name = "tvmouse-handshake"
         }.start()
-        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) line else null
+
+        val finished = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        ready?.let { return it }
+        if (!finished) {
+            throw IllegalStateException("Инжектор мыши не ответил за $timeoutMs мс")
+        }
+        throw IllegalStateException(
+            "Инжектор мыши на ТВ не запустился: ${failure ?: lastLine ?: "процесс завершился молча"}"
+        )
     }
 
     private fun escapeInputText(text: String): String {
@@ -401,7 +597,7 @@ class AdbManager(private val context: Context) {
     suspend fun listPackages(includeSystem: Boolean): Result<List<AppEntry>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                if (!isConnected) throw IllegalStateException(NO_CONNECTION)
+                    if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
                 refreshAdbKeyboardState()
 
                 val main = shell(if (includeSystem) "pm list packages" else "pm list packages -3")
@@ -434,7 +630,7 @@ class AdbManager(private val context: Context) {
         runCatching {
             val pkg = packageName.trim()
             if (pkg.isEmpty()) throw IllegalArgumentException("Пустой package name")
-            if (!isConnected) throw IllegalStateException(NO_CONNECTION)
+                if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
 
             val component = resolveActivity(pkg, "android.intent.category.LAUNCHER")
             if (component != null) {
@@ -463,7 +659,7 @@ class AdbManager(private val context: Context) {
             runCatching {
                 val pkg = packageName.trim()
                 if (pkg.isEmpty()) throw IllegalArgumentException("Пустой package name")
-                if (!isConnected) throw IllegalStateException(NO_CONNECTION)
+                    if (!ensureConnected()) throw IllegalStateException(NO_CONNECTION)
 
                 val result = shell(if (enabled) "pm enable $pkg" else "pm disable-user --user 0 $pkg")
                 // На части прошивок pm пишет вердикт в stderr, поэтому смотрим весь вывод.
@@ -685,7 +881,21 @@ class AdbManager(private val context: Context) {
 
     // ---------- Приватные помощники ----------
 
-    private fun requireClient(): Dadb = dadb ?: throw IllegalStateException(NO_CONNECTION)
+    /**
+     * Гарантирует живой сокет, поднимая его при необходимости.
+     *
+     * Нужно операциям, которым важен сам клиент dadb: без этого после обрыва
+     * связи вкладка приложений просто отвечала бы «Нет подключения к ТВ»,
+     * хотя переподключение решает вопрос за секунду.
+     */
+    private suspend fun ensureConnected(): Boolean {
+        if (dadb != null) return true
+        return reconnect()
+    }
+
+    private suspend fun requireClient(): Dadb =
+        dadb ?: (if (reconnect()) dadb else null)
+            ?: throw IllegalStateException(NO_CONNECTION)
 
     private fun getOrCreateKeyPair(): AdbKeyPair {
         keyPair?.let { return it }

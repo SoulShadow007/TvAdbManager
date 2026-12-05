@@ -18,6 +18,7 @@ import java.lang.reflect.Method;
  *   D / U   — нажать / отпустить левую кнопку в текущей точке;
  *   C       — клик (D + U);
  *   S steps — колесо мыши: положительное значение крутит вниз, отрицательное — вверх;
+ *   P       — проверка канала: телефон так узнаёт, что сокет ещё живой;
  *   Q       — выйти.
  * </pre>
  *
@@ -42,6 +43,8 @@ public final class MouseServer {
     private static long downTime;
     private static boolean pressed;
     private static boolean hovering;
+    /** Об отказе инжекции сообщаем только один раз, иначе зальём канал. */
+    private static boolean notified;
 
     private MouseServer() {
     }
@@ -89,6 +92,9 @@ public final class MouseServer {
                     return move(line);
                 case 'S':
                     return scroll(line);
+                case 'P':
+                    // Ping: телефон проверяет этим, что канал ещё живой
+                    return true;
                 case 'D':
                     downTime = SystemClock.uptimeMillis();
                     pressed = true;
@@ -202,11 +208,27 @@ public final class MouseServer {
         // асинхронной инжекции нет, а утечка здесь — один объект в мусор.
     }
 
+    /**
+     * Отправить событие в систему.
+     *
+     * Отказ сообщаем один раз: если прошивка не пускает инжекцию, то на каждое
+     * движение пальца печатать ошибку бессмысленно, а одну строку телефон
+     * покажет в интерфейсе — по ней сразу видно, что чинить.
+     */
     private static void inject(MotionEvent event, int mode) {
         try {
-            injectMethod.invoke(injector, event, mode);
+            Object result = injectMethod.invoke(injector, event, mode);
+            if (result instanceof Boolean && !((Boolean) result) && !notified) {
+                notified = true;
+                System.out.println("ERR inject-rejected " + MotionEvent.actionToString(event.getAction()));
+                System.out.flush();
+            }
         } catch (Throwable error) {
-            System.out.println("ERR " + error);
+            if (!notified) {
+                notified = true;
+                System.out.println("ERR " + error);
+                System.out.flush();
+            }
         }
     }
 

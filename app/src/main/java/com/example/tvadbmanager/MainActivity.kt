@@ -434,6 +434,7 @@ private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
     val accent = when (vm.mouseState) {
         MouseState.LIVE -> MaterialTheme.colorScheme.primary
         MouseState.STARTING -> MaterialTheme.colorScheme.secondary
+        MouseState.LOST -> MaterialTheme.colorScheme.error
         MouseState.ERROR -> MaterialTheme.colorScheme.tertiary
         MouseState.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -465,17 +466,25 @@ private fun MouseStatePill(vm: TvAdbViewModel, modifier: Modifier = Modifier) {
 /** Причина, по которой указатель не появился: без неё непонятно, что чинить. */
 @Composable
 private fun MouseErrorNotice(vm: TvAdbViewModel) {
-    val reason = vm.mouseStatus ?: return
-    if (vm.mouseState != MouseState.ERROR) return
-    Text(
-        text = reason,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.error,
-        textAlign = TextAlign.Center,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp)
-    )
+    if (vm.mouseState != MouseState.ERROR && vm.mouseState != MouseState.LOST) return
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        vm.mouseStatus?.let { reason ->
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+        // Связь могла умереть совсем (ТВ ушёл в спящий режим) — тогда
+        // переподключение руками быстрее, чем ждать сторожа
+        TextButton(onClick = vm::reconnectNow) { Text("Переподключить") }
+    }
 }
 
 /**

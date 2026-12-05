@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -27,8 +27,8 @@ android {
         // Дефолт ниже нужен только локальной сборке, но и он должен быть не
         // меньше последнего релиза: versionCode ниже установленного Android
         // не даст поставить сборку поверх выпущенной.
-        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10501
-        versionName = (findProperty("appVersionName") as String?) ?: "1.5.1"
+        versionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10502
+        versionName = (findProperty("appVersionName") as String?) ?: "1.5.2"
 
         vectorDrawables {
             useSupportLibrary = true

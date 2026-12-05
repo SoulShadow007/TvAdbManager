@@ -3,6 +3,7 @@ package com.example.tvadbmanager
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -10,6 +11,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Насколько готов инжектор мыши на ТВ. */
@@ -22,6 +25,9 @@ enum class MouseState(val title: String) {
 
     /** Инжектор работает: ТВ двигает свой системный курсор. */
     LIVE("Курсор на ТВ"),
+
+    /** Сокет к ТВ умер: переподключаемся, инжектор поднимем на новом. */
+    LOST("Связь с ТВ потеряна"),
 
     /** Инжектор не поднялся: без него указателя на ТВ не будет. */
     ERROR("Инжектор не запустился")
@@ -59,11 +65,52 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
          * каждые пару миллиметров хода пальца, как на ноутбуке.
          */
         const val SCROLL_STEP_PER_SCREEN = 3f
+
+        /** Сколько раз пробуем поднять инжектор, прежде чем показать ошибку. */
+        const val MOUSE_START_ATTEMPTS = 3
+
+        /** Пауза между попытками: ТВ успевает отпустить старый exec-поток. */
+        const val MOUSE_RETRY_DELAY_MS = 900L
+
+        /** Не чаще раза в пять секунд пробуем поднять мышь по касанию тачпада. */
+        const val MOUSE_ATTEMPT_COOLDOWN_MS = 5000L
+
+        /** Пауза перед перезапуском умершего на ходу инжектора. */
+        const val MOUSE_RESTART_DELAY_MS = 700L
+
+        /**
+         * Как часто проверяем, что сокет ещё живой.
+         *
+         * Проверка идёт по тому же каналу, что и мышь, поэтому она же не даёт
+         * Wi-Fi уснуть и заодно ловит обрыв до первого нажатия на пульт.
+         */
+        const val WATCHDOG_INTERVAL_MS = 4000L
     }
 
     private val prefs = application.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private val adb = AdbManager(application.applicationContext)
+
+    init {
+        // Мёртвый сокет dadb иначе так и остался бы «подключённым»: пульт и мышь
+        // продолжали бы падать с «Connection lost while writing to device»
+        adb.onLinkLost = { reason ->
+            if (connected) {
+                statusText = "Связь с ТВ прервалась — переподключаюсь…"
+                if (mouseState == MouseState.LIVE) {
+                    mouseState = MouseState.LOST
+                    mouseStatus = reason
+                }
+            }
+        }
+        // Инжектор мыши жил на старом сокете: на новом его нужно поднять заново
+        adb.onLinkRestored = {
+            if (connected) {
+                statusText = "${deviceName ?: "ТВ"} · связь восстановлена"
+                restartMouse()
+            }
+        }
+    }
 
     // ------------------------------------------------------------------ вкладки
 
@@ -109,8 +156,18 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
         errorMessage = null
     }
 
+    private var lastMessage = ""
+    private var lastMessageAt = 0L
+
     private fun reportMessage(text: String) {
-        errorMessage = text.ifBlank { "Неизвестная ошибка" }
+        val message = text.ifBlank { "Неизвестная ошибка" }
+        // Одинаковые ошибки сыпались бы на каждое нажатие пульта: одну и ту же
+        // строку показываем не чаще, чем раз в две секунды
+        val now = SystemClock.elapsedRealtime()
+        if (message == lastMessage && now - lastMessageAt < 2000L) return
+        lastMessage = message
+        lastMessageAt = now
+        errorMessage = message
         errorTick += 1
     }
 
@@ -158,7 +215,9 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
                     apkStatus = null
                     toolsStatus = null
                     // Мышь поднимаем сразу: указатель нужен на ТВ, а не на телефоне
-                    startMouse()
+                    restartMouse()
+                    // Сторож проверяет сокет, пока приложение открыто
+                    startWatchdog()
                 },
                 onFailure = { error ->
                     connected = false
@@ -173,6 +232,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         stopMouse()
+        stopWatchdog()
         mouseState = MouseState.OFF
         mouseStatus = null
         adb.disconnect()
@@ -764,6 +824,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
             }
             // после reboot связь обрывается в любом случае
             stopMouse()
+            stopWatchdog()
             mouseState = MouseState.OFF
             mouseStatus = null
             adb.disconnect()
@@ -795,44 +856,169 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     private var mouseInjector: MouseInjector? = null
 
+    private var mouseJob: Job? = null
+
+    private var watchdogJob: Job? = null
+
+    /** Когда последний раз пробовали поднять инжектор: защита от шторма попыток. */
+    private var lastMouseAttemptAt = 0L
+
     /**
      * Поднимает инжектор мыши на ТВ.
      *
      * Курсор показывает сам телевизор: инжектор шлёт hover-события настоящей
      * мыши, и система рисует на экране ТВ свой указатель. Приложению для этого
      * не нужен ни поток экрана, ни собственная стрелка — только этот процесс.
+     *
+     * Попыток несколько: после обрыва связи ТВ ещё держит старый exec-поток, и
+     * первый запуск может не ответить. Один отказ не должен убивать мышь до
+     * перезапуска приложения.
      */
-    private fun startMouse() {
-        stopMouse()
-        mouseState = MouseState.STARTING
-        mouseStatus = null
-        viewModelScope.launch {
-            adb.startMouseInjector().fold(
-                onSuccess = { injector ->
+    private fun restartMouse() {
+        if (!connected) return
+        if (mouseJob?.isActive == true) return
+        lastMouseAttemptAt = SystemClock.elapsedRealtime()
+        releaseInjector()
+        mouseJob = viewModelScope.launch {
+            mouseState = MouseState.STARTING
+            mouseStatus = null
+            var lastError = "Инжектор не запустился"
+            for (attempt in 1..MOUSE_START_ATTEMPTS) {
+                if (!connected) return@launch
+                val result = adb.startMouseInjector(::onInjectorDead, ::onInjectorNotice)
+                val injector = result.getOrNull()
+                if (injector != null && injector.isAlive) {
                     mouseInjector = injector
                     mouseState = MouseState.LIVE
                     mouseStatus = "ТВ ${injector.screenWidth}×${injector.screenHeight}"
-                },
-                onFailure = { error ->
-                    mouseState = MouseState.ERROR
-                    mouseStatus = error.message?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "Инжектор не запустился"
+                    return@launch
                 }
-            )
+                injector?.close()
+                lastError = result.exceptionOrNull()?.message?.trim().orEmpty()
+                    .ifEmpty { "Инжектор не запустился" }
+                if (attempt < MOUSE_START_ATTEMPTS) {
+                    mouseState = MouseState.STARTING
+                    mouseStatus = "Попытка $attempt из $MOUSE_START_ATTEMPTS: $lastError"
+                    delay(MOUSE_RETRY_DELAY_MS)
+                }
+            }
+            mouseState = MouseState.ERROR
+            mouseStatus = lastError
         }
     }
 
+    /**
+     * Попытка поднять мышь по требованию (палец на тачпаде), но не чаще раза
+     * в несколько секунд: иначе каждое движение слало бы новую пачку запусков.
+     */
+    private fun requestMouse() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastMouseAttemptAt < MOUSE_ATTEMPT_COOLDOWN_MS) return
+        restartMouse()
+    }
+
     private fun stopMouse() {
+        mouseJob?.cancel()
+        mouseJob = null
+        releaseInjector()
+    }
+
+    private fun releaseInjector() {
         mouseInjector?.close()
         mouseInjector = null
     }
 
+    /** Инжектор на ТВ умер во время работы: молча оставлять тачпад нельзя. */
+    private fun onInjectorDead(reason: String) {
+        viewModelScope.launch {
+            if (!connected) return@launch
+            // Связь уже восстанавливается — новый инжектор поднимет onLinkRestored
+            if (adb.isReconnecting) return@launch
+            mouseState = MouseState.LOST
+            mouseStatus = reason
+            delay(MOUSE_RESTART_DELAY_MS)
+            restartMouse()
+        }
+    }
+
+    /** Инжектор пожаловался изнутри ТВ — показываем причину, а не «не работает». */
+    private fun onInjectorNotice(text: String) {
+        mouseStatus = text
+    }
+
+    /**
+     * Сторож связи.
+     *
+     * Проверяет канал по тому же сокету: у живой мыши — ping в инжектор, иначе
+     * короткая команда. Так обрыв обнаруживается до первого нажатия, а не в
+     * момент, когда пользователь уже ждёт, что пульт сработает.
+     */
+    private fun startWatchdog() {
+        stopWatchdog()
+        watchdogJob = viewModelScope.launch {
+            while (connected) {
+                delay(WATCHDOG_INTERVAL_MS)
+                if (!connected) return@launch
+                val injector = mouseInjector
+                if (injector != null && injector.isAlive && mouseState == MouseState.LIVE) {
+                    injector.ping()
+                } else {
+                    adb.heartbeat()
+                    // Мышь сама не поднимется, если первый запуск не удался:
+                    // пробуем снова, пока пользователь не трогает тачпад
+                    if (mouseState != MouseState.LIVE && mouseState != MouseState.STARTING) {
+                        requestMouse()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+    }
+
+    /** Ручное переподключение: кнопка на случай, когда связь точно потеряна. */
+    fun reconnectNow() {
+        if (connecting) return
+        viewModelScope.launch {
+            connecting = true
+            statusText = "Переподключаюсь…"
+            val ok = adb.reconnect()
+            connecting = false
+            if (ok) {
+                connected = true
+                statusText = "${deviceName ?: "ТВ"} · связь восстановлена"
+                restartMouse()
+                startWatchdog()
+            } else {
+                statusText = "ТВ не отвечает"
+                reportMessage("Переподключиться не удалось: проверьте, что ТВ включён и в той же сети")
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- тачпад
+
+    /**
+     * Канал к инжектору, если он жив.
+     *
+     * Мёртвый канал не должен превращаться в «тачпад молчит»: касание площадки —
+     * самый естественный момент поднять инжектор заново.
+     */
+    private fun liveInjector(): MouseInjector? {
+        val injector = mouseInjector
+        if (injector == null || !injector.isAlive) {
+            requestMouse()
+            return null
+        }
+        return injector
+    }
 
     /** Движение пальца по площадке: dx/dy — доля её ширины и высоты. */
     fun touchpadMove(dxFrac: Float, dyFrac: Float) {
-        val injector = mouseInjector ?: return
+        val injector = liveInjector() ?: return
         // В пиксели экрана ТВ: тачпад и телевизор живут в разных масштабах
         injector.move(
             dxFrac * injector.screenWidth * sensitivity,
@@ -842,22 +1028,22 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Досылает остаток накопленного движения — вызывается, когда палец оторвался. */
     fun touchpadSettle() {
-        mouseInjector?.flush()
+        liveInjector()?.flush()
     }
 
     /** Клик в текущей точке указателя: палец тапнул по площадке. */
     fun touchpadClick() {
         if (!requireConnection()) return
-        mouseInjector?.click()
+        liveInjector()?.click()
     }
 
     /** Палец задержался на площадке — берём кнопку мыши, чтобы тащить объект. */
     fun touchpadPress() {
-        mouseInjector?.press()
+        liveInjector()?.press()
     }
 
     fun touchpadRelease() {
-        mouseInjector?.release()
+        liveInjector()?.release()
     }
 
     /**
@@ -868,7 +1054,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
      * отсюда и ощущение «прыжков».
      */
     fun touchpadScroll(dyFrac: Float) {
-        val injector = mouseInjector ?: return
+        val injector = liveInjector() ?: return
         // Палец вверх (dy < 0) — содержимое вниз, как на ноутбуке
         injector.scroll(dyFrac * SCROLL_STEP_PER_SCREEN * sensitivity)
     }
@@ -906,6 +1092,7 @@ class TvAdbViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         // Сначала отпускаем инжектор: он держит exec-поток на ТВ
+        stopWatchdog()
         stopMouse()
         adb.close()
         super.onCleared()
