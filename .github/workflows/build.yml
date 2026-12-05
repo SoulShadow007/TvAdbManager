@@ -36,17 +36,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Раннер GitHub не гарантирует ровно те SDK-пакеты, что нужны проекту:
-      # compileSdk 34 и build-tools 36.0.0 ставим сами, иначе сборка умирает на
-      # «Failed to find Build Tools revision 36.0.0».
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # Android SDK уже стоит на раннере, но не в той конфигурации, что нужна
+      # проекту: compileSdk 34 и build-tools 36.0.0 доставляем сами, иначе сборка
+      # умирает на «Failed to find Build Tools revision 36.0.0».
+      #
+      # Внешний android-actions/setup-android не используем: он внутри зовёт
+      # `sdkmanager tools`, а пакета `tools` в репозитории Google больше нет —
+      # экшен падает с exit code 1.
+      - name: Install Android SDK packages
         run: |
           set -eu
-          sdkmanager --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
-          echo "ANDROID_HOME=${ANDROID_HOME}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          SDKM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKM" --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
+          echo "android.jar: $(ls -l "$SDK_ROOT/platforms/android-34/android.jar")"
+          echo "d8.jar: $(ls -l "$SDK_ROOT/build-tools/36.0.0/lib/d8.jar")"
 
       # Gradle 8.7 без обёртки: setup-gradle кладёт нужную версию в PATH.
       - name: Set up Gradle
@@ -92,17 +103,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Раннер GitHub не гарантирует ровно те SDK-пакеты, что нужны проекту:
-      # compileSdk 34 и build-tools 36.0.0 ставим сами, иначе сборка умирает на
-      # «Failed to find Build Tools revision 36.0.0».
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # Android SDK уже стоит на раннере, но не в той конфигурации, что нужна
+      # проекту: compileSdk 34 и build-tools 36.0.0 доставляем сами, иначе сборка
+      # умирает на «Failed to find Build Tools revision 36.0.0».
+      #
+      # Внешний android-actions/setup-android не используем: он внутри зовёт
+      # `sdkmanager tools`, а пакета `tools` в репозитории Google больше нет —
+      # экшен падает с exit code 1.
+      - name: Install Android SDK packages
         run: |
           set -eu
-          sdkmanager --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
-          echo "ANDROID_HOME=${ANDROID_HOME}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          SDKM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKM" --install "platforms;android-34" "build-tools;36.0.0" > /dev/null
+          echo "android.jar: $(ls -l "$SDK_ROOT/platforms/android-34/android.jar")"
+          echo "d8.jar: $(ls -l "$SDK_ROOT/build-tools/36.0.0/lib/d8.jar")"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
